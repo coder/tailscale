@@ -5,7 +5,6 @@
 package interfaces
 
 import (
-	"bytes"
 	"fmt"
 	"net"
 	"net/http"
@@ -360,6 +359,7 @@ type IPFilter func(ip netip.Addr) bool
 // EqualFiltered reports whether s and s2 are equal,
 // considering only interfaces in s for which filter returns true,
 // and considering only IPs for those interfaces for which filterIP returns true.
+// Of an interface's own fields, only whether it is up is compared.
 func (s *State) EqualFiltered(s2 *State, useInterface InterfaceFilter, useIP IPFilter) bool {
 	if s == nil && s2 == nil {
 		return true
@@ -388,7 +388,12 @@ func (s *State) EqualFiltered(s2 *State, useInterface InterfaceFilter, useIP IPF
 		if !ok {
 			return false
 		}
-		if !interfacesEqual(i, i2) || !prefixesEqualFiltered(ips, ips2, useIP) {
+		// Only consider IP changes and up/down state transitions
+		// as interesting. Transient metadata changes (Flags like FlagRunning,
+		// MTU, etc.) should not trigger a major link change, as they cause
+		// false "major" events when the OS notifies us of interface changes
+		// that don't affect connectivity.
+		if i.IsUp() != i2.IsUp() || !prefixesEqualFiltered(ips, ips2, useIP) {
 			return false
 		}
 	}
@@ -409,14 +414,6 @@ func (s *State) HasIP(ip netip.Addr) bool {
 		}
 	}
 	return false
-}
-
-func interfacesEqual(a, b Interface) bool {
-	return a.Index == b.Index &&
-		a.MTU == b.MTU &&
-		a.Name == b.Name &&
-		a.Flags == b.Flags &&
-		bytes.Equal([]byte(a.HardwareAddr), []byte(b.HardwareAddr))
 }
 
 func filteredIPPs(ipps []netip.Prefix, useIP IPFilter) []netip.Prefix {
