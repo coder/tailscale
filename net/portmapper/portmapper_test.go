@@ -57,6 +57,24 @@ func TestClientProbeThenMap(t *testing.T) {
 	t.Logf("createOrGetMapping: %v, %v", ext, err)
 }
 
+func TestProbeCallerDeadline(t *testing.T) {
+	c := NewClient(t.Logf, nil, &DebugKnobs{DisablePMP: true, DisablePCP: true, DisableUPnP: true}, nil)
+	defer c.Close()
+	c.SetGatewayLookupFunc(testIPAndGateway)
+	ctx, cancel := context.WithTimeout(t.Context(), portMapServiceTimeout/10)
+	defer cancel()
+	if _, err := c.Probe(ctx); err != context.DeadlineExceeded {
+		t.Fatalf("Probe: got %v, want caller deadline exceeded", err)
+	}
+	if !c.lastProbe.IsZero() {
+		t.Fatal("interrupted probe cached as complete")
+	}
+	// The probe's own timeout still means that no service responded.
+	if res, err := c.Probe(t.Context()); err != nil || res != (ProbeResult{}) {
+		t.Fatalf("unanswered probe: got %+v, %v; want empty result, nil", res, err)
+	}
+}
+
 func TestProbeIntegration(t *testing.T) {
 	igd, err := NewTestIGD(t.Logf, TestIGDOptions{PMP: true, PCP: true, UPnP: true})
 	if err != nil {

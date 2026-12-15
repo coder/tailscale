@@ -714,22 +714,22 @@ func (rs *reportState) setOptBool(b *opt.Bool, v bool) {
 	b.Set(v)
 }
 
-func (rs *reportState) probePortMapServices() {
+func (rs *reportState) probePortMapServices(ctx context.Context) {
 	defer rs.waitPortMap.Done()
 
-	rs.setOptBool(&rs.report.UPnP, false)
-	rs.setOptBool(&rs.report.PMP, false)
-	rs.setOptBool(&rs.report.PCP, false)
-
-	res, err := rs.c.PortMapper.Probe(context.Background())
+	res, err := rs.c.PortMapper.Probe(ctx)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// Interrupted discovery says nothing about service availability.
+			return
+		}
 		if !errors.Is(err, portmapper.ErrGatewayRange) {
 			// "skipping portmap; gateway range likely lacks support"
 			// is not very useful, and too spammy on cloud systems.
 			// If there are other errors, we want to log those.
 			rs.c.logf("probePortMapServices: %v", err)
 		}
-		return
+		res = portmapper.ProbeResult{}
 	}
 
 	rs.setOptBool(&rs.report.UPnP, res.UPnP)
@@ -855,7 +855,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap) (_ *Report,
 
 	if !c.SkipExternalNetwork && c.PortMapper != nil {
 		rs.waitPortMap.Add(1)
-		go rs.probePortMapServices()
+		go rs.probePortMapServices(ctx)
 	}
 
 	if f := c.GetSTUNConn4; f != nil {

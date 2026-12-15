@@ -707,13 +707,17 @@ type ProbeResult struct {
 }
 
 // Probe returns a summary of which port mapping services are
-// available on the network.
+// available on the network. If ctx expires before discovery finishes,
+// Probe returns ctx.Err() instead of caching the probe as complete.
 //
 // If a probe has run recently and there haven't been any network changes since,
 // the returned result might be server from the Client's cache, without
 // sending any network traffic.
 func (c *Client) Probe(ctx context.Context) (res ProbeResult, err error) {
 	gw, myIP, ok := c.gatewayAndSelfIP()
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
 	if !ok {
 		return res, ErrGatewayRange
 	}
@@ -725,17 +729,20 @@ func (c *Client) Probe(ctx context.Context) (res ProbeResult, err error) {
 		}
 	}()
 
-	uc, err := c.listenPacket(context.Background(), "udp4", ":0")
+	uc, err := c.listenPacket(ctx, "udp4", ":0")
 	if err != nil {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
 		c.logf("ProbePCP: %v", err)
 		return res, err
 	}
 	defer uc.Close()
 	// Coder needs to optimize for low initial connection times, so
 	// punching the correct hole immediately isn't required.
-	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	probeCtx, cancel := context.WithTimeout(ctx, portMapServiceTimeout)
 	defer cancel()
-	defer closeCloserOnContextDone(ctx, uc)()
+	defer closeCloserOnContextDone(probeCtx, uc)()
 
 	pxpAddr := netip.AddrPortFrom(gw, c.pxpPort())
 	upnpAddr := netip.AddrPortFrom(gw, c.upnpPort())
@@ -819,8 +826,10 @@ func (c *Client) Probe(ctx context.Context) (res ProbeResult, err error) {
 		}
 		n, src, err := uc.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			if ctx.Err() == context.DeadlineExceeded {
-				err = nil
+			if probeCtx.Err() != nil {
+				// Only our own timeout completes discovery. A caller that
+				// stopped the probe must not advance lastProbe.
+				return res, ctx.Err()
 			}
 			return res, err
 		}
