@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"sort"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/net/interfaces"
+	"tailscale.com/net/portmapper"
 	"tailscale.com/net/stun/stuntest"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
@@ -62,6 +64,32 @@ func TestBasic(t *testing.T) {
 	}
 	if r.PreferredDERP != 1 {
 		t.Errorf("PreferredDERP = %v; want 1", r.PreferredDERP)
+	}
+}
+
+func TestGetReportCancelsPortMapping(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pm := portmapper.NewClient(t.Logf, nil, &portmapper.DebugKnobs{
+		DisablePMP: true, DisablePCP: true, DisableUPnP: true,
+	}, nil)
+	defer pm.Close()
+	pm.SetGatewayLookupFunc(func() (gw, ip netip.Addr, ok bool) {
+		// Cancel during discovery, not before GetReport starts the probe.
+		cancel()
+		lo := netip.MustParseAddr("127.0.0.1")
+		return lo, lo, true
+	})
+	c := &Client{Logf: t.Logf, PortMapper: pm, UDPBindAddr: "127.0.0.1:0"}
+	r, err := c.GetReport(ctx, &tailcfg.DERPMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("port mapping probe did not run")
+	}
+	if r.AnyPortMappingChecked() {
+		t.Error("interrupted discovery reported a definitive port mapping result")
 	}
 }
 
