@@ -203,6 +203,54 @@ func TestStateEqualFilteredIPFilter(t *testing.T) {
 	}
 }
 
+func TestStateEqualFilteredInterfaceFields(t *testing.T) {
+	const flags = net.FlagUp | net.FlagBroadcast | net.FlagMulticast | net.FlagRunning
+	state := func(flags net.Flags, mtu int) *State {
+		return &State{
+			DefaultRouteInterface: "en0",
+			Interface: map[string]Interface{
+				"en0": {Interface: &net.Interface{Name: "en0", Flags: flags, MTU: mtu}},
+			},
+			InterfaceIPs: map[string][]netip.Prefix{
+				"en0": {netip.MustParsePrefix("10.0.0.12/24")},
+			},
+			HaveV4: true,
+		}
+	}
+
+	tests := []struct {
+		name   string
+		s1, s2 *State
+		want   bool
+	}{
+		{
+			name: "interface-flags-changed-no-ip-change",
+			s1:   state(flags, 1500),
+			s2:   state(flags&^net.FlagRunning, 1500),
+			want: true,
+		},
+		{
+			name: "interface-mtu-changed-no-ip-change",
+			s1:   state(flags, 1500),
+			s2:   state(flags, 9000),
+			want: true,
+		},
+		{
+			name: "interface-went-down",
+			s1:   state(flags, 1500),
+			s2:   state(flags&^net.FlagUp, 1500),
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.s2.EqualFiltered(tt.s1, UseInterestingInterfaces, UseInterestingIPs); got != tt.want {
+				t.Errorf("EqualFiltered = %v; want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestStateString(t *testing.T) {
 	tests := []struct {
 		name string
