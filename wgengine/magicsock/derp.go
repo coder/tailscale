@@ -144,6 +144,7 @@ func (c *Conn) setNearestDERP(derpNum int) (wantDERP bool) {
 	if !c.wantDerpLocked() {
 		c.myDerp = 0
 		health.SetMagicSockDERPHome(0)
+		c.derpState.setHome(0)
 		return false
 	}
 	if derpNum == c.myDerp {
@@ -155,6 +156,7 @@ func (c *Conn) setNearestDERP(derpNum int) (wantDERP bool) {
 	}
 	c.myDerp = derpNum
 	health.SetMagicSockDERPHome(derpNum)
+	c.derpState.setHome(derpNum)
 
 	if c.privateKey.IsZero() {
 		// No private key yet, so DERP connections won't come up anyway.
@@ -379,6 +381,7 @@ func (c *Conn) derpWriteChanOfAddr(addr netip.AddrPort, peer key.NodePublic) cha
 	*ad.lastWrite = time.Now()
 	ad.createTime = time.Now()
 	c.activeDerp[regionID] = ad
+	c.derpState.addRegion(regionID, dc)
 	metricNumDERPConns.Set(int64(len(c.activeDerp)))
 	c.logActiveDerpLocked()
 	c.setPeerLastDerpLocked(peer, regionID, regionID)
@@ -504,6 +507,7 @@ func (c *Conn) runDerpReader(ctx context.Context, derpFakeAddr netip.AddrPort, d
 		msg, connGen, err := dc.RecvDetail()
 		if err != nil {
 			health.SetDERPRegionConnectedState(regionID, false)
+			c.derpState.setConnected(regionID, dc, err)
 			// Forget that all these peers have routes.
 			for peer := range peerPresent {
 				delete(peerPresent, peer)
@@ -548,6 +552,7 @@ func (c *Conn) runDerpReader(ctx context.Context, derpFakeAddr netip.AddrPort, d
 		switch m := msg.(type) {
 		case derp.ServerInfoMessage:
 			health.SetDERPRegionConnectedState(regionID, true)
+			c.derpState.setConnected(regionID, dc, nil)
 			health.SetDERPRegionHealth(regionID, "") // until declared otherwise
 			c.logf("magicsock: derp-%d connected; connGen=%v", regionID, connGen)
 			continue
@@ -751,6 +756,7 @@ func (c *Conn) SetDERPMap(dm *tailcfg.DERPMap) {
 			changes = true
 			if rid == c.myDerp {
 				c.myDerp = 0
+				c.derpState.setHome(0)
 			}
 			c.closeDerpLocked(rid, "derp-region-redefined")
 		}
@@ -829,6 +835,7 @@ func (c *Conn) closeDerpLocked(regionID int, why string) {
 		go ad.c.Close()
 		ad.cancel()
 		delete(c.activeDerp, regionID)
+		c.derpState.removeRegion(regionID)
 		metricNumDERPConns.Set(int64(len(c.activeDerp)))
 	}
 }
