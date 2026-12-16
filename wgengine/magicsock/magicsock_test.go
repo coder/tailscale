@@ -3180,3 +3180,57 @@ func waitForEndpoints(t *testing.T, ms *Conn) {
 	}
 	t.Fatal("endpoint was not found after 50 attempts")
 }
+
+func TestDERPStateCallback(t *testing.T) {
+	logf, closeLogf := logger.LogfCloser(t.Logf)
+	defer closeLogf()
+
+	derpMap, cleanup := runDERPAndStun(t, logf, localhostListener{}, netaddr.IPv4(127, 0, 0, 1))
+	defer cleanup()
+
+	// Buffered so the callback does not block magicsock before the test
+	// starts reading.
+	states := make(chan DERPState, 1000)
+	done := make(chan struct{})
+	m := &natlab.Machine{Name: "m1"}
+	ms := newMagicStackFunc(t, logger.WithPrefix(logf, "conn1: "), m, derpMap, func(c *Conn) {
+		c.SetDERPStateCallback(func(s DERPState) {
+			select {
+			case states <- s:
+			case <-done:
+			}
+		})
+	})
+	defer ms.Close()
+	// Unblock the callback before closing the Conn.
+	defer close(done)
+
+	waitFor := func(desc string, ok func(DERPState) bool) {
+		t.Helper()
+		timeout := time.After(10 * time.Second)
+		for {
+			select {
+			case s := <-states:
+				if ok(s) {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for DERP state: %s", desc)
+			}
+		}
+	}
+	waitFor("home region connected", func(s DERPState) bool {
+		r, ok := s.HomeRegion()
+		return ok && r.RegionID == 1 && r.Connected && r.Err == nil
+	})
+	if r, ok := ms.conn.DERPState().HomeRegion(); !ok || !r.Connected {
+		t.Fatalf("DERPState().HomeRegion() = %+v, %v; want connected", r, ok)
+	}
+
+	// Removing the DERP map closes the connection.
+	ms.conn.SetDERPMap(nil)
+	waitFor("no DERP connections", func(s DERPState) bool {
+		_, ok := s.HomeRegion()
+		return !ok && len(s.Regions) == 0
+	})
+}

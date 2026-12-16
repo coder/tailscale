@@ -322,6 +322,10 @@ type Conn struct {
 	// connection is forced to use WebSockets.
 	derpForcedWebsocketFunc func(region int, reason string)
 
+	// derpState tracks the state of DERP connections for DERPState and
+	// SetDERPStateCallback.
+	derpState derpStateTracker
+
 	// wgPinger is the WireGuard only pinger used for latency measurements.
 	wgPinger lazy.SyncValue[*ping.Pinger]
 }
@@ -806,6 +810,22 @@ func (c *Conn) SetDERPForcedWebsocketCallback(fn func(region int, reason string)
 		a.c.SetForcedWebsocketCallback(fn)
 	}
 	c.mu.Unlock()
+}
+
+// DERPState returns the current state of the node's DERP connections.
+func (c *Conn) DERPState() DERPState {
+	return c.derpState.state()
+}
+
+// SetDERPStateCallback sets a callback that is called with the current
+// DERPState immediately, and again whenever it changes: when the home
+// region changes, a DERP connection is added or closed, or a connection
+// comes up or fails. Pass nil to remove the callback.
+//
+// The callback is called synchronously and in order, possibly with
+// internal locks held, so it must not block or call methods on the Conn.
+func (c *Conn) SetDERPStateCallback(fn func(DERPState)) {
+	c.derpState.setCallback(fn)
 }
 
 // LastRecvActivityOfNodeKey describes the time we last got traffic from
