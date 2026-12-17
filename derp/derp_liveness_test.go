@@ -358,13 +358,14 @@ func TestLivenessKeepAliveIsStillSent(t *testing.T) {
 	c := newAckingClient(t, lt.ts, "agent")
 
 	keepAlives := 0
-	for range 7 {
+	for i := range 7 {
 		lt.clk.Advance(10 * time.Second)
 		ping, n := recvPing(t, c)
 		keepAlives += n
 		if err := c.c.SendPong(ping); err != nil {
 			t.Fatal(err)
 		}
+		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, int64(i)+1)
 	}
 	if keepAlives == 0 {
 		// The keep-alive of this tick was written after the ping.
@@ -401,10 +402,12 @@ func TestLivenessOldConnectionOfReconnectedClient(t *testing.T) {
 	wantConnClosed(t, old)
 	waitExpvar(t, "dup_client_keys", &lt.ts.s.dupClientKeys, 0)
 
+	want := lt.ts.s.gotPong.Value() + 1
 	ping, _ := recvPing(t, fresh)
 	if err := fresh.c.SendPong(ping); err != nil {
 		t.Fatal(err)
 	}
+	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
 	lt.answerPings(t, fresh, 10*time.Second, 1)
 	if n := lt.silentCloses(); n != 1 {
 		t.Errorf("silent closes = %d; want 1", n)
