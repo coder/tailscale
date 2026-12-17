@@ -113,6 +113,7 @@ type Server struct {
 	metaCert    []byte // the encoded x509 cert to send after LetsEncrypt cert+intermediate
 	dupPolicy   dupPolicy
 	debug       bool
+	liveness    ClientLiveness
 
 	// Counters:
 	packetsSent, bytesSent       expvar.Int
@@ -134,6 +135,9 @@ type Server struct {
 	peerGoneNotHereFrames        expvar.Int // number of peer not here frames sent
 	gotPing                      expvar.Int // number of ping frames from client
 	sentPong                     expvar.Int // number of pong frames enqueued to client
+	sentPing                     expvar.Int // number of ping frames sent to clients
+	gotPong                      expvar.Int // number of pong frames from clients
+	silentCloses                 metrics.LabelMap
 	accepts                      expvar.Int
 	curClients                   expvar.Int
 	curHomeClients               expvar.Int // ones with preferred
@@ -323,6 +327,7 @@ func NewServer(privateKey key.NodePrivate, logf logger.Logf) *Server {
 		packetsRecvByKind:    metrics.LabelMap{Label: "kind"},
 		packetsDroppedReason: metrics.LabelMap{Label: "reason"},
 		packetsDroppedType:   metrics.LabelMap{Label: "type"},
+		silentCloses:         metrics.LabelMap{Label: "reason"},
 		clients:              map[key.NodePublic]clientSet{},
 		clientsMesh:          map[key.NodePublic]PacketForwarder{},
 		netConns:             map[Conn]chan struct{}{},
@@ -349,6 +354,9 @@ func NewServer(privateKey key.NodePrivate, logf logger.Logf) *Server {
 
 	s.packetsDroppedTypeDisco = s.packetsDroppedType.Get("disco")
 	s.packetsDroppedTypeOther = s.packetsDroppedType.Get("other")
+
+	// Create the label now so the counter reads zero before the first close.
+	s.silentCloses.Get(string(SilentCloseSilence))
 	return s
 }
 
@@ -365,6 +373,52 @@ func (s *Server) SetMeshKey(v string) {
 // It must be called before serving begins.
 func (s *Server) SetVerifyClient(v bool) {
 	s.verifyClients = v
+}
+
+// ClientLiveness configures how the server checks that its clients are
+// still there. The zero value turns the check off.
+type ClientLiveness struct {
+	// PingInterval is how often the server pings a client that said it
+	// answers pings. Zero turns the check off.
+	PingInterval time.Duration
+	// ReadTimeout is how long such a client may send nothing before the
+	// server closes its connection.
+	ReadTimeout time.Duration
+	// OnSilentClose, if set, is called once for each connection the server
+	// closes because the client went silent. It must not block.
+	OnSilentClose func(SilentClose)
+}
+
+// SilentClose describes a connection the server closed because the client
+// went silent.
+type SilentClose struct {
+	Key        key.NodePublic
+	RemoteAddr string
+	Reason     SilentCloseReason
+	SilentFor  time.Duration
+}
+
+// SilentCloseReason says which check closed a silent client.
+type SilentCloseReason string
+
+// SilentCloseSilence means the client sent nothing for the read timeout.
+const SilentCloseSilence SilentCloseReason = "silence"
+
+// SetClientLiveness sets how the server checks that its clients are still
+// there.
+//
+// It must be called before serving begins.
+func (s *Server) SetClientLiveness(cfg ClientLiveness) error {
+	if cfg.PingInterval < 0 || cfg.ReadTimeout < 0 {
+		return errors.New("derp: liveness durations must not be negative")
+	}
+	// A client is silent for a whole interval between two pongs, so an equal
+	// or shorter timeout would close a healthy idle client.
+	if cfg.PingInterval > 0 && cfg.ReadTimeout <= cfg.PingInterval {
+		return fmt.Errorf("derp: read timeout %v must be longer than ping interval %v", cfg.ReadTimeout, cfg.PingInterval)
+	}
+	s.liveness = cfg
+	return nil
 }
 
 // HasMeshKey reports whether the server is configured with a mesh key.
@@ -735,6 +789,7 @@ func (s *Server) accept(ctx context.Context, nc Conn, brw *bufio.ReadWriter, rem
 	if s.debug {
 		c.debug = true
 	}
+	c.lastRecv.Store(s.clock.Now().UnixNano())
 
 	s.registerClient(c)
 	defer s.unregisterClient(c)
@@ -811,6 +866,7 @@ func (c *sclient) run(ctx context.Context) error {
 			return fmt.Errorf("client %s: readFrameHeader: %w", c.key.ShortString(), err)
 		}
 		c.s.noteClientActivity(c)
+		c.lastRecv.Store(c.s.clock.Now().UnixNano())
 		switch ft {
 		case frameNotePreferred:
 			err = c.handleFrameNotePreferred(ft, fl)
@@ -824,6 +880,8 @@ func (c *sclient) run(ctx context.Context) error {
 			err = c.handleFrameClosePeer(ft, fl)
 		case framePing:
 			err = c.handleFramePing(ft, fl)
+		case framePong:
+			err = c.handleFramePong(ft, fl)
 		default:
 			err = c.handleUnknownFrame(ft, fl)
 		}
@@ -835,6 +893,12 @@ func (c *sclient) run(ctx context.Context) error {
 }
 
 func (c *sclient) handleUnknownFrame(ft frameType, fl uint32) error {
+	_, err := io.CopyN(io.Discard, c.br, int64(fl))
+	return err
+}
+
+func (c *sclient) handleFramePong(ft frameType, fl uint32) error {
+	c.s.gotPong.Add(1)
 	_, err := io.CopyN(io.Discard, c.br, int64(fl))
 	return err
 }
@@ -1366,8 +1430,14 @@ type sclient struct {
 	connectedAt time.Time
 	preferred   bool
 
+	// lastRecv is when the last frame from the client arrived, in
+	// nanoseconds of the server clock. The reader writes it and the sender
+	// reads it.
+	lastRecv atomic.Int64
+
 	// Owned by sender, not thread-safe.
-	bw *lazyBufioWriter
+	bw       *lazyBufioWriter
+	lastTick time.Time // when the previous liveness tick ran
 
 	// Guarded by s.mu
 	//
@@ -1477,6 +1547,15 @@ func (c *sclient) sendLoop(ctx context.Context) error {
 	keepAliveTick, keepAliveTickChannel := c.s.clock.NewTicker(keepAlive + jitter)
 	defer keepAliveTick.Stop()
 
+	var pingTick tstime.TickerController
+	var pingTickChannel <-chan time.Time
+	if interval := c.s.liveness.PingInterval; interval > 0 && c.checksLiveness() {
+		// Only the first tick is delayed by a random amount. It stops clients
+		// that connected together from being pinged together.
+		pingTick, pingTickChannel = c.s.clock.NewTicker(interval + livenessJitter(interval))
+		defer pingTick.Stop()
+	}
+
 	var werr error // last write error
 	for {
 		if werr != nil {
@@ -1507,6 +1586,9 @@ func (c *sclient) sendLoop(ctx context.Context) error {
 		case <-keepAliveTickChannel:
 			werr = c.sendKeepAlive()
 			continue
+		case <-pingTickChannel:
+			werr = c.onPingTick(pingTick)
+			continue
 		default:
 			// Flush any writes from the 3 sends above, or from
 			// the blocking loop below.
@@ -1535,8 +1617,71 @@ func (c *sclient) sendLoop(ctx context.Context) error {
 			continue
 		case <-keepAliveTickChannel:
 			werr = c.sendKeepAlive()
+		case <-pingTickChannel:
+			werr = c.onPingTick(pingTick)
 		}
 	}
+}
+
+// errSilentClient ends the send loop of a client that went silent.
+var errSilentClient = errors.New("derp: client went silent")
+
+// livenessJitter is a variable so tests can make ticks land on whole
+// intervals.
+var livenessJitter = func(interval time.Duration) time.Duration {
+	return time.Duration(rand.Int63n(int64(interval)))
+}
+
+// checksLiveness reports whether the server checks that this client is
+// still there. A client that does not answer pings cannot be told apart
+// from a dead one, and a mesh peer is quiet for long periods by design.
+func (c *sclient) checksLiveness() bool {
+	return c.info.CanAckPings && !c.canMesh
+}
+
+// onPingTick closes the connection if the client has been silent for the
+// read timeout, and pings the client otherwise.
+func (c *sclient) onPingTick(tick tstime.TickerController) error {
+	lv := c.s.liveness
+	now := c.s.clock.Now()
+	if c.lastTick.IsZero() {
+		tick.Reset(lv.PingInterval)
+	} else {
+		sinceTick := now.Sub(c.lastTick)
+		if sinceTick < lv.PingInterval/2 {
+			// After a pause the ticker can deliver an old tick and the
+			// next one together. The first of them already did the work.
+			return nil
+		}
+		if sinceTick >= 2*lv.PingInterval {
+			// A tick this late means the server itself was paused. Frames
+			// the client sent in that time may not be read yet, so the
+			// silence is counted from now.
+			c.lastRecv.Store(now.UnixNano())
+		}
+	}
+	c.lastTick = now
+
+	silent := now.Sub(time.Unix(0, c.lastRecv.Load()))
+	if silent >= lv.ReadTimeout {
+		return c.closeSilent(SilentCloseSilence, silent)
+	}
+	return c.sendPing()
+}
+
+// closeSilent records that the client went silent and returns the error
+// that ends the send loop. The send loop then closes the connection.
+func (c *sclient) closeSilent(reason SilentCloseReason, silent time.Duration) error {
+	c.s.silentCloses.Add(string(reason), 1)
+	if f := c.s.liveness.OnSilentClose; f != nil {
+		f(SilentClose{
+			Key:        c.key,
+			RemoteAddr: c.remoteAddr,
+			Reason:     reason,
+			SilentFor:  silent,
+		})
+	}
+	return errSilentClient
 }
 
 func (c *sclient) setWriteDeadline() {
@@ -1554,6 +1699,21 @@ func (c *sclient) sendPong(data [8]byte) error {
 	c.s.sentPong.Add(1)
 	c.setWriteDeadline()
 	if err := writeFrameHeader(c.bw.bw(), framePong, uint32(len(data))); err != nil {
+		return err
+	}
+	_, err := c.bw.Write(data[:])
+	return err
+}
+
+// sendPing sends a ping frame, without flushing.
+func (c *sclient) sendPing() error {
+	var data [8]byte
+	if _, err := crand.Read(data[:]); err != nil {
+		return err
+	}
+	c.s.sentPing.Add(1)
+	c.setWriteDeadline()
+	if err := writeFrameHeader(c.bw.bw(), framePing, uint32(len(data))); err != nil {
 		return err
 	}
 	_, err := c.bw.Write(data[:])
@@ -1848,6 +2008,9 @@ func (s *Server) ExpVar() expvar.Var {
 	m.Set("home_moves_out", &s.homeMovesOut)
 	m.Set("got_ping", &s.gotPing)
 	m.Set("sent_pong", &s.sentPong)
+	m.Set("sent_ping", &s.sentPing)
+	m.Set("got_pong", &s.gotPong)
+	m.Set("counter_silent_closes_reason", &s.silentCloses)
 	m.Set("peer_gone_disconnected_frames", &s.peerGoneDisconnectedFrames)
 	m.Set("peer_gone_not_here_frames", &s.peerGoneNotHereFrames)
 	m.Set("packets_forwarded_out", &s.packetsForwardedOut)
