@@ -8,6 +8,7 @@ import (
 	"context"
 	"expvar"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,8 +31,8 @@ type livenessTest struct {
 	closes chan SilentClose
 }
 
-// testClock is a fake clock that counts the tickers in use and can run a
-// function before each Advance.
+// testClock is a fake clock that counts the send loops' tickers in use and
+// can run a function before each Advance.
 type testClock struct {
 	*tstest.Clock
 	tickers       atomic.Int64
@@ -40,8 +41,24 @@ type testClock struct {
 
 func (c *testClock) NewTicker(d time.Duration) (tstime.TickerController, <-chan time.Time) {
 	tc, ch := c.Clock.NewTicker(d)
+	// On Linux each client also has a ticker for TCP statistics, and only
+	// when the kernel reports them. Counting by caller leaves it out.
+	if !calledFromSendLoop() {
+		return tc, ch
+	}
 	c.tickers.Add(1)
 	return &countedTicker{TickerController: tc, clock: c}, ch
+}
+
+// calledFromSendLoop reports whether sclient.sendLoop called the caller of
+// this function.
+func calledFromSendLoop() bool {
+	var pcs [1]uintptr
+	if runtime.Callers(3, pcs[:]) == 0 {
+		return false
+	}
+	frame, _ := runtime.CallersFrames(pcs[:]).Next()
+	return strings.HasSuffix(frame.Function, ".(*sclient).sendLoop")
 }
 
 func (c *testClock) Advance(d time.Duration) time.Time {
@@ -83,7 +100,7 @@ func newLivenessTest(t *testing.T, cfg ClientLiveness) *livenessTest {
 	return lt
 }
 
-// waitTickers waits until every connected client's send loop has its
+// waitTickers waits until the send loop of every connected client has its
 // tickers.
 func (lt *livenessTest) waitTickers(t *testing.T) {
 	t.Helper()
