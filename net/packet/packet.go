@@ -373,12 +373,19 @@ func (q *Parsed) decode6Fragment(b []byte) (continueDecode bool) {
 	frag := b[q.subofs:]
 	nextHdr := ipproto.Proto(frag[0])
 	fragOfs := binary.BigEndian.Uint16(frag[2:4]) >> 3
+	moreFrags := frag[3]&1 != 0
 
 	// Step over the fragment header. The real sub-protocol (first fragment)
 	// or the continued payload (later fragments) begins here.
 	q.subofs += ip6FragHeaderLength
 
 	if fragOfs == 0 {
+		// TSMP is never fragmented, and its consumers parse the message
+		// from this packet alone. decode4 rejects it the same way.
+		if nextHdr == ipproto.TSMP && moreFrags {
+			q.IPProto = unknown
+			return false
+		}
 		// First fragment: decode the real sub-protocol's header so the
 		// filter can match on its ports. The switch in decode6 performs
 		// the per-protocol bounds checks, including rejecting a first

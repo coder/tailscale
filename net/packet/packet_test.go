@@ -419,6 +419,33 @@ var udp6ShortFirstFragmentDecode = Parsed{
 	Dst:       mustIPPort("[2607:f8b0:400a:809::200e]:0"),
 }
 
+// The first fragment of a fragmented TSMP message over IPv6. TSMP is never
+// fragmented, and its consumers parse it from one packet, so this must be
+// Unknown, as decode4 does for IPv4.
+var tsmp6FirstFragmentBuffer = []byte{
+	// IPv6 header. Next header = 44 (Fragment), payload len = 16.
+	0x60, 0x00, 0x00, 0x00, 0x00, 0x10, 0x2c, 0x40,
+	// Src addr
+	0x20, 0x01, 0x05, 0x59, 0xbc, 0x13, 0x54, 0x00, 0x17, 0x49, 0x46, 0x28, 0x39, 0x34, 0x0e, 0x1b,
+	// Dst addr
+	0x26, 0x07, 0xf8, 0xb0, 0x40, 0x0a, 0x08, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x0e,
+	// Fragment extension header: NextHeader=TSMP(99), Reserved, Offset=0 + M=1, Identification.
+	0x63, 0x00, 0x00, 0x01, 0xde, 0xad, 0xbe, 0xef,
+	// Start of a TSMP message.
+	0x72, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61,
+}
+
+var tsmp6FirstFragmentDecode = Parsed{
+	b:      tsmp6FirstFragmentBuffer,
+	subofs: 48,
+	length: len(tsmp6FirstFragmentBuffer),
+
+	IPVersion: 6,
+	IPProto:   Unknown,
+	Src:       mustIPPort("[2001:559:bc13:5400:1749:4628:3934:e1b]:0"),
+	Dst:       mustIPPort("[2607:f8b0:400a:809::200e]:0"),
+}
+
 // A non-first fragment whose offset is small enough that its bytes could
 // overlap the transport header on reassembly. Mirrors decode4's
 // ipv4SmallOffsetFragment: reject as Unknown to prevent overlapping-fragment
@@ -716,6 +743,7 @@ func TestDecode(t *testing.T) {
 		{"ipv6_frag_short_first", udp6ShortFirstFragmentBuffer, udp6ShortFirstFragmentDecode},
 		{"ipv6_frag_small_offset", udp6SmallOffsetFragmentBuffer, udp6SmallOffsetFragmentDecode},
 		{"ipv6_frag_chained", udp6ChainedFragmentBuffer, udp6ChainedFragmentDecode},
+		{"ipv6_frag_tsmp", tsmp6FirstFragmentBuffer, tsmp6FirstFragmentDecode},
 		{"ipv4_fragtooshort", tcp4ShortFragmentBuffer, tcp4ShortFragmentDecode},
 
 		{"ip97", mustHexDecode("4500 0019 d186 4000 4061 751d 644a 4603 6449 e549 6865 6c6c 6f"), Parsed{
