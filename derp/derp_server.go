@@ -382,7 +382,7 @@ type ClientLiveness struct {
 	// answers pings. Zero turns the check off.
 	PingInterval time.Duration
 	// ReadTimeout is how long such a client may send nothing before the
-	// server closes its connection.
+	// server closes its connection. It must be at least twice PingInterval.
 	ReadTimeout time.Duration
 	// OnSilentClose, if set, is called once for each connection the server
 	// closes because the client went silent. It must not block.
@@ -412,10 +412,11 @@ func (s *Server) SetClientLiveness(cfg ClientLiveness) error {
 	if cfg.PingInterval < 0 || cfg.ReadTimeout < 0 {
 		return errors.New("derp: liveness durations must not be negative")
 	}
-	// A client is silent for a whole interval between two pongs, so an equal
-	// or shorter timeout would close a healthy idle client.
-	if cfg.PingInterval > 0 && cfg.ReadTimeout <= cfg.PingInterval {
-		return fmt.Errorf("derp: read timeout %v must be longer than ping interval %v", cfg.ReadTimeout, cfg.PingInterval)
+	// The first ping is sent up to two intervals after a client connects,
+	// and an idle client sends nothing before it. A shorter timeout would
+	// close a healthy client that was never pinged.
+	if cfg.PingInterval > 0 && cfg.ReadTimeout < 2*cfg.PingInterval {
+		return fmt.Errorf("derp: read timeout %v must be at least twice the ping interval %v", cfg.ReadTimeout, cfg.PingInterval)
 	}
 	s.liveness = cfg
 	return nil

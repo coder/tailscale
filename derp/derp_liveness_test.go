@@ -489,6 +489,21 @@ func TestLivenessCleanCloseIsNotReported(t *testing.T) {
 	lt.wantNoSilentClose(t)
 }
 
+func TestLivenessIdleClientIsPingedBeforeItCanBeClosed(t *testing.T) {
+	// The shortest read timeout the server accepts, and the longest delay
+	// of the first tick.
+	const interval = 10 * time.Second
+	lt := newLivenessTest(t, ClientLiveness{PingInterval: interval, ReadTimeout: 2 * interval})
+	setLivenessJitter(t, interval-1)
+	c := newAckingClient(t, lt.ts, "agent")
+
+	// The client sends nothing until the server's first ping.
+	lt.answerPings(t, c, 2*interval-1, 1)
+	lt.answerPings(t, c, interval, 3)
+
+	lt.wantNoSilentClose(t)
+}
+
 func TestSetClientLiveness(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -497,15 +512,21 @@ func TestSetClientLiveness(t *testing.T) {
 	}{
 		{"Off", ClientLiveness{}, ""},
 		{"On", ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second}, ""},
+		{"TimeoutIsTwoIntervals", ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 20 * time.Second}, ""},
+		{
+			"TimeoutJustUnderTwoIntervals",
+			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 20*time.Second - 1},
+			"derp: read timeout 19.999999999s must be at least twice the ping interval 10s",
+		},
+		{
+			"TimeoutBetweenOneAndTwoIntervals",
+			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 15 * time.Second},
+			"derp: read timeout 15s must be at least twice the ping interval 10s",
+		},
 		{
 			"TimeoutEqualsInterval",
 			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 10 * time.Second},
-			"derp: read timeout 10s must be longer than ping interval 10s",
-		},
-		{
-			"TimeoutBelowInterval",
-			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 5 * time.Second},
-			"derp: read timeout 5s must be longer than ping interval 10s",
+			"derp: read timeout 10s must be at least twice the ping interval 10s",
 		},
 		{
 			"NegativeInterval",
