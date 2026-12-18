@@ -866,6 +866,8 @@ func (c *sclient) run(ctx context.Context) error {
 		}
 		c.s.noteClientActivity(c)
 		c.noteRecv(c.s.clock.Now())
+		c.frameNum++
+		c.handlingFrame.Store(c.frameNum)
 		switch ft {
 		case frameNotePreferred:
 			err = c.handleFrameNotePreferred(ft, fl)
@@ -884,6 +886,7 @@ func (c *sclient) run(ctx context.Context) error {
 		default:
 			err = c.handleUnknownFrame(ft, fl)
 		}
+		c.handlingFrame.Store(0)
 		if err != nil {
 			c.logConnectivityf("handle frame type %d len %d err %v", ft, fl, err)
 			return err
@@ -1428,15 +1431,22 @@ type sclient struct {
 	br          *bufio.Reader
 	connectedAt time.Time
 	preferred   bool
+	frameNum    uint64 // number of frames read so far
 
 	// lastRecv is when the last frame from the client arrived, as
 	// nanoseconds after connectedAt. The reader writes it and the sender
 	// reads it. Zero means nothing has arrived since the client connected.
 	lastRecv atomic.Int64
 
+	// handlingFrame is zero while the reader waits for the next frame.
+	// While the reader handles a frame it holds that frame's number, which
+	// is different for each frame.
+	handlingFrame atomic.Uint64
+
 	// Owned by sender, not thread-safe.
-	bw       *lazyBufioWriter
-	lastTick time.Time // when the previous liveness tick ran
+	bw              *lazyBufioWriter
+	lastTick        time.Time // when the previous liveness tick ran
+	frameAtLastTick uint64    // handlingFrame at the previous liveness tick
 
 	// Guarded by s.mu
 	//
@@ -1660,6 +1670,16 @@ func (c *sclient) onPingTick(tick tstime.TickerController) error {
 		}
 	}
 	c.lastTick = now
+
+	// The reader has been handling one frame since the previous tick, for
+	// example because it waits on another server to forward a packet. It
+	// has read nothing the client sent in that time, so the silence says
+	// nothing about the client and is counted from now.
+	frame := c.handlingFrame.Load()
+	if frame != 0 && frame == c.frameAtLastTick {
+		c.noteRecv(now)
+	}
+	c.frameAtLastTick = frame
 
 	silent := c.silentFor(now)
 	if silent >= lv.ReadTimeout {

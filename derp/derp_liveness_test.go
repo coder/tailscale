@@ -9,6 +9,7 @@ import (
 	"expvar"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -502,6 +503,140 @@ func TestLivenessIdleClientIsPingedBeforeItCanBeClosed(t *testing.T) {
 	lt.answerPings(t, c, interval, 3)
 
 	lt.wantNoSilentClose(t)
+}
+
+// blockingFwd stands in for the link to another server that has stopped
+// answering. ForwardPacket does not return until release is closed.
+type blockingFwd struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingFwd() *blockingFwd {
+	return &blockingFwd{entered: make(chan struct{}, 1), release: make(chan struct{})}
+}
+
+func (f *blockingFwd) ForwardPacket(src, dst key.NodePublic, payload []byte) error {
+	f.entered <- struct{}{}
+	<-f.release
+	return nil
+}
+
+func (f *blockingFwd) String() string { return "blocking" }
+
+// blockReader makes the server's reader for c wait inside a frame handler
+// until the returned function is called.
+func (lt *livenessTest) blockReader(t *testing.T, c *testClient) (unblock func()) {
+	t.Helper()
+	fwd := newBlockingFwd()
+	elsewhere := key.NewNode().Public()
+	lt.ts.s.AddPacketForwarder(elsewhere, fwd)
+	if err := c.c.Send(elsewhere, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-fwd.entered:
+	case <-time.After(recvWait):
+		t.Fatal("timed out waiting for the server to forward the packet")
+	}
+	// Without this a failed test would wait forever for the server to
+	// shut down.
+	release := sync.OnceFunc(func() { close(fwd.release) })
+	t.Cleanup(release)
+	return func() {
+		release()
+		lt.waitReadersIdle(t)
+	}
+}
+
+// waitReadersIdle waits until no reader on the server is inside a frame
+// handler.
+func (lt *livenessTest) waitReadersIdle(t *testing.T) {
+	t.Helper()
+	idle := func() bool {
+		s := lt.ts.s
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, set := range s.clients {
+			busy := false
+			set.ForeachClient(func(c *sclient) {
+				if c.handlingFrame.Load() != 0 {
+					busy = true
+				}
+			})
+			if busy {
+				return false
+			}
+		}
+		return true
+	}
+	deadline := time.Now().Add(recvWait)
+	for !idle() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the server's readers")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestLivenessBlockedReader(t *testing.T) {
+	cfg := ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second}
+
+	t.Run("HealthyClientIsKept", func(t *testing.T) {
+		lt := newLivenessTest(t, cfg)
+		c := newAckingClient(t, lt.ts, "agent")
+		unblock := lt.blockReader(t, c)
+
+		// The client answers every ping for 40 seconds. The server reads
+		// none of the answers, because its reader is waiting on another
+		// server.
+		for range 4 {
+			lt.clk.Advance(10 * time.Second)
+			ping, _ := recvPing(t, c)
+			if err := c.c.SendPong(ping); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lt.wantNoSilentClose(t)
+		if got := lt.ts.s.gotPong.Value(); got != 0 {
+			t.Fatalf("got_pong = %d; want 0 while the reader is blocked", got)
+		}
+
+		unblock()
+		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 4)
+		lt.answerPings(t, c, 10*time.Second, 3)
+		lt.wantNoSilentClose(t)
+	})
+
+	t.Run("DeadClientIsClosedAfterTheReaderReturns", func(t *testing.T) {
+		lt := newLivenessTest(t, cfg)
+		c := newAckingClient(t, lt.ts, "agent")
+		unblock := lt.blockReader(t, c)
+
+		// The client is gone and answers nothing. The reader is blocked
+		// for 40 seconds, so the server cannot tell yet.
+		for range 4 {
+			lt.clk.Advance(10 * time.Second)
+			recvPing(t, c)
+		}
+		lt.wantNoSilentClose(t)
+		unblock()
+		readerReturned := lt.clk.Now()
+
+		for range 2 {
+			lt.clk.Advance(10 * time.Second)
+			recvPing(t, c)
+		}
+		lt.clk.Advance(10 * time.Second)
+
+		got := lt.wantSilentClose(t)
+		if got.Reason != SilentCloseSilence || got.SilentFor != 30*time.Second {
+			t.Errorf("silent close = %+v; want reason %q after 30s", got, SilentCloseSilence)
+		}
+		if d := lt.clk.Now().Sub(readerReturned); d != 30*time.Second {
+			t.Errorf("closed %v after the reader returned; want 30s", d)
+		}
+	})
 }
 
 func TestLivenessSilenceDoesNotUseTimeOfDay(t *testing.T) {
