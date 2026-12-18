@@ -10,10 +10,12 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"tailscale.com/tstest"
+	"tailscale.com/tstime"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )
@@ -24,8 +26,38 @@ const recvWait = 10 * time.Second
 
 type livenessTest struct {
 	ts     *testServer
-	clk    *tstest.Clock
+	clk    *testClock
 	closes chan SilentClose
+}
+
+// testClock is a fake clock that counts the tickers in use and can run a
+// function before each Advance.
+type testClock struct {
+	*tstest.Clock
+	tickers       atomic.Int64
+	beforeAdvance func()
+}
+
+func (c *testClock) NewTicker(d time.Duration) (tstime.TickerController, <-chan time.Time) {
+	tc, ch := c.Clock.NewTicker(d)
+	c.tickers.Add(1)
+	return &countedTicker{TickerController: tc, clock: c}, ch
+}
+
+func (c *testClock) Advance(d time.Duration) time.Time {
+	c.beforeAdvance()
+	return c.Clock.Advance(d)
+}
+
+type countedTicker struct {
+	tstime.TickerController
+	clock *testClock
+	once  sync.Once
+}
+
+func (tc *countedTicker) Stop() {
+	tc.once.Do(func() { tc.clock.tickers.Add(-1) })
+	tc.TickerController.Stop()
 }
 
 func newLivenessTest(t *testing.T, cfg ClientLiveness) *livenessTest {
@@ -33,9 +65,13 @@ func newLivenessTest(t *testing.T, cfg ClientLiveness) *livenessTest {
 	setLivenessJitter(t, 0)
 
 	lt := &livenessTest{
-		clk:    tstest.NewClock(tstest.ClockOpts{Start: time.Unix(1_000_000, 0)}),
+		clk:    &testClock{Clock: tstest.NewClock(tstest.ClockOpts{Start: time.Unix(1_000_000, 0)})},
 		closes: make(chan SilentClose, 8),
 	}
+	// A client's send loop creates its tickers shortly after the client
+	// connects. A ticker created after the clock has moved counts from
+	// the new time, and the tick the test waits for would never come.
+	lt.clk.beforeAdvance = func() { lt.waitTickers(t) }
 	cfg.OnSilentClose = func(e SilentClose) { lt.closes <- e }
 	lt.ts = newTestServerWithSetup(t, context.Background(), func(s *Server) {
 		s.clock = lt.clk
@@ -45,6 +81,37 @@ func newLivenessTest(t *testing.T, cfg ClientLiveness) *livenessTest {
 	})
 	t.Cleanup(func() { lt.ts.close(t) })
 	return lt
+}
+
+// waitTickers waits until every connected client's send loop has its
+// tickers.
+func (lt *livenessTest) waitTickers(t *testing.T) {
+	t.Helper()
+	want := func() (n int64) {
+		s := lt.ts.s
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, set := range s.clients {
+			set.ForeachClient(func(c *sclient) {
+				n++ // keep-alive
+				if s.liveness.PingInterval > 0 && c.checksLiveness() {
+					n++
+				}
+			})
+		}
+		return n
+	}
+	deadline := time.Now().Add(recvWait)
+	for {
+		got, want := lt.clk.tickers.Load(), want()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tickers in use = %d; want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func setLivenessJitter(t *testing.T, d time.Duration) {
