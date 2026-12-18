@@ -138,8 +138,8 @@ func setLivenessJitter(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { livenessJitter = old })
 }
 
-func (lt *livenessTest) silentCloses() int64 {
-	return lt.ts.s.silentCloses.Get(string(SilentCloseSilence)).Value()
+func (lt *livenessTest) silentCloses(reason SilentCloseReason) int64 {
+	return lt.ts.s.silentCloses.Get(string(reason)).Value()
 }
 
 func (lt *livenessTest) wantNoSilentClose(t *testing.T) {
@@ -149,8 +149,10 @@ func (lt *livenessTest) wantNoSilentClose(t *testing.T) {
 		t.Fatalf("unexpected silent close: %+v", e)
 	default:
 	}
-	if n := lt.silentCloses(); n != 0 {
-		t.Fatalf("silent closes = %d; want 0", n)
+	for _, reason := range []SilentCloseReason{SilentCloseSilence, SilentCloseProbe} {
+		if n := lt.silentCloses(reason); n != 0 {
+			t.Fatalf("silent closes for %q = %d; want 0", reason, n)
+		}
 	}
 }
 
@@ -333,7 +335,7 @@ func TestLivenessSilentClientIsClosed(t *testing.T) {
 			}
 			wantConnClosed(t, c)
 			w.wantGone(t, c.pub)
-			if n := lt.silentCloses(); n != 1 {
+			if n := lt.silentCloses(SilentCloseSilence); n != 1 {
 				t.Errorf("silent closes = %d; want 1", n)
 			}
 		})
@@ -494,7 +496,7 @@ func TestLivenessOldConnectionOfReconnectedClient(t *testing.T) {
 	}
 	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
 	lt.answerPings(t, fresh, 10*time.Second, 1)
-	if n := lt.silentCloses(); n != 1 {
+	if n := lt.silentCloses(SilentCloseSilence); n != 1 {
 		t.Errorf("silent closes = %d; want 1", n)
 	}
 }
@@ -814,6 +816,12 @@ func TestSetClientLiveness(t *testing.T) {
 			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 10 * time.Second},
 			"derp: read timeout 10s must be at least twice the ping interval 10s",
 		},
+		{
+			"NegativeProbeTimeout",
+			ClientLiveness{ProbeTimeout: -time.Second},
+			"derp: liveness durations must not be negative",
+		},
+		{"ProbeOnly", ClientLiveness{ProbeTimeout: 3 * time.Second}, ""},
 		{
 			"NegativeInterval",
 			ClientLiveness{PingInterval: -time.Second},
