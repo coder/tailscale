@@ -864,7 +864,12 @@ func (c *sclient) run(ctx context.Context) error {
 			}
 			return fmt.Errorf("client %s: readFrameHeader: %w", c.key.ShortString(), err)
 		}
-		c.s.noteClientActivity(c)
+		// A pong only answers the server's own ping. If it counted as
+		// activity, two live connections with one key would take turns
+		// being the active one on every ping.
+		if ft != framePong {
+			c.s.noteClientActivity(c)
+		}
 		c.noteRecv(c.s.clock.Now())
 		c.frameNum++
 		c.handlingFrame.Store(c.frameNum)

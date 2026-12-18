@@ -499,6 +499,55 @@ func TestLivenessOldConnectionOfReconnectedClient(t *testing.T) {
 	}
 }
 
+func TestLivenessPongsDoNotChangeActiveDuplicate(t *testing.T) {
+	tests := []struct {
+		name   string
+		policy dupPolicy
+	}{
+		{"LastWriterIsActive", lastWriterIsActive},
+		{"DisableFighters", disableFighters},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
+			lt.ts.s.dupPolicy = tt.policy
+			peer := newRegularClient(t, lt.ts, "peer")
+			priv := key.NewNode()
+			first := newPingClient(t, lt.ts, "first", priv, CanAckPings(true))
+			second := newPingClient(t, lt.ts, "second", priv, CanAckPings(true))
+			waitExpvar(t, "dup_client_keys", &lt.ts.s.dupClientKeys, 1)
+
+			// Both connections are alive and answer every ping. The first
+			// one answers last each time.
+			for range 3 {
+				lt.clk.Advance(10 * time.Second)
+				for _, c := range []*testClient{second, first} {
+					want := lt.ts.s.gotPong.Value() + 1
+					ping, _ := recvPing(t, c)
+					if err := c.c.SendPong(ping); err != nil {
+						t.Fatal(err)
+					}
+					waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
+				}
+			}
+			lt.wantNoSilentClose(t)
+
+			// A packet for the key still goes to the connection that
+			// connected last.
+			if err := peer.c.Send(priv.Public(), []byte("hello")); err != nil {
+				t.Fatal(err)
+			}
+			m, err := second.c.recvTimeout(recvWait)
+			if err != nil {
+				t.Fatalf("second: waiting for the packet: %v", err)
+			}
+			if pkt, ok := m.(ReceivedPacket); !ok || string(pkt.Data) != "hello" {
+				t.Fatalf("second: got %T %v; want the packet", m, m)
+			}
+		})
+	}
+}
+
 func TestLivenessLateTick(t *testing.T) {
 	cfg := ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second}
 
