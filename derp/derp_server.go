@@ -790,8 +790,6 @@ func (s *Server) accept(ctx context.Context, nc Conn, brw *bufio.ReadWriter, rem
 	if s.debug {
 		c.debug = true
 	}
-	c.lastRecv.Store(s.clock.Now().UnixNano())
-
 	s.registerClient(c)
 	defer s.unregisterClient(c)
 
@@ -867,7 +865,7 @@ func (c *sclient) run(ctx context.Context) error {
 			return fmt.Errorf("client %s: readFrameHeader: %w", c.key.ShortString(), err)
 		}
 		c.s.noteClientActivity(c)
-		c.lastRecv.Store(c.s.clock.Now().UnixNano())
+		c.noteRecv(c.s.clock.Now())
 		switch ft {
 		case frameNotePreferred:
 			err = c.handleFrameNotePreferred(ft, fl)
@@ -1431,9 +1429,9 @@ type sclient struct {
 	connectedAt time.Time
 	preferred   bool
 
-	// lastRecv is when the last frame from the client arrived, in
-	// nanoseconds of the server clock. The reader writes it and the sender
-	// reads it.
+	// lastRecv is when the last frame from the client arrived, as
+	// nanoseconds after connectedAt. The reader writes it and the sender
+	// reads it. Zero means nothing has arrived since the client connected.
 	lastRecv atomic.Int64
 
 	// Owned by sender, not thread-safe.
@@ -1658,16 +1656,30 @@ func (c *sclient) onPingTick(tick tstime.TickerController) error {
 			// A tick this late means the server itself was paused. Frames
 			// the client sent in that time may not be read yet, so the
 			// silence is counted from now.
-			c.lastRecv.Store(now.UnixNano())
+			c.noteRecv(now)
 		}
 	}
 	c.lastTick = now
 
-	silent := now.Sub(time.Unix(0, c.lastRecv.Load()))
+	silent := c.silentFor(now)
 	if silent >= lv.ReadTimeout {
 		return c.closeSilent(SilentCloseSilence, silent)
 	}
 	return c.sendPing()
+}
+
+// noteRecv records now as the time of the client's last frame.
+//
+// The time is kept as a duration since connectedAt and not as a time of
+// day. A step of the system clock would otherwise look like silence and
+// close every client.
+func (c *sclient) noteRecv(now time.Time) {
+	c.lastRecv.Store(int64(now.Sub(c.connectedAt)))
+}
+
+// silentFor reports how long ago the client's last frame arrived.
+func (c *sclient) silentFor(now time.Time) time.Duration {
+	return now.Sub(c.connectedAt) - time.Duration(c.lastRecv.Load())
 }
 
 // closeSilent records that the client went silent and returns the error

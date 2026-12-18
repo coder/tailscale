@@ -504,6 +504,24 @@ func TestLivenessIdleClientIsPingedBeforeItCanBeClosed(t *testing.T) {
 	lt.wantNoSilentClose(t)
 }
 
+func TestLivenessSilenceDoesNotUseTimeOfDay(t *testing.T) {
+	// A step of the system clock changes the time of day and nothing else.
+	// A test cannot step the clock, so this checks what is stored: an
+	// offset from the connect time, which a step cannot change.
+	c := &sclient{connectedAt: time.Now()}
+	if got := c.silentFor(c.connectedAt.Add(7 * time.Second)); got != 7*time.Second {
+		t.Errorf("silence before any frame = %v; want 7s", got)
+	}
+
+	c.noteRecv(c.connectedAt.Add(20 * time.Second))
+	if got := time.Duration(c.lastRecv.Load()); got != 20*time.Second {
+		t.Errorf("stored time of the last frame = %v; want 20s after connect", got)
+	}
+	if got := c.silentFor(c.connectedAt.Add(30 * time.Second)); got != 10*time.Second {
+		t.Errorf("silence = %v; want 10s", got)
+	}
+}
+
 func TestSetClientLiveness(t *testing.T) {
 	tests := []struct {
 		name    string
