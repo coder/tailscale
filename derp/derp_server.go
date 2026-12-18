@@ -386,6 +386,9 @@ type ClientLiveness struct {
 	ReadTimeout time.Duration
 	// OnSilentClose, if set, is called once for each connection the server
 	// closes because the client went silent. It must not block.
+	//
+	// It runs before the connection is closed. Until it returns, the
+	// server still lists the client as connected.
 	OnSilentClose func(SilentClose)
 }
 
