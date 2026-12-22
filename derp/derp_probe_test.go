@@ -10,12 +10,6 @@ import (
 	"tailscale.com/types/key"
 )
 
-var probeOn = ClientLiveness{
-	PingInterval: 10 * time.Second,
-	ReadTimeout:  25 * time.Second,
-	ProbeTimeout: 3 * time.Second,
-}
-
 // routeFwd stands in for the link to another server in the mesh.
 type routeFwd struct {
 	name string
@@ -38,48 +32,35 @@ func (f *routeFwd) String() string { return f.name }
 // packet reaches c after all of them.
 func waitSendLoopIdle(t *testing.T, from, c *testClient) {
 	t.Helper()
-	if err := from.c.Send(c.pub, []byte("sync")); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		m, err := c.c.recvTimeout(recvWait)
-		if err != nil {
-			t.Fatalf("%s: waiting for a packet: %v", c.name, err)
-		}
-		switch m := m.(type) {
-		case ReceivedPacket:
-			return
-		case KeepAliveMessage:
-		default:
-			t.Fatalf("%s: waiting for a packet: got %T", c.name, m)
-		}
-	}
+	sendPacketTo(t, from, c)
 }
 
-func (lt *livenessTest) wantPingsSent(t *testing.T, want int64) {
+func answerPing(t *testing.T, lt *livenessTest, c *testClient) PingMessage {
 	t.Helper()
-	if got := lt.ts.s.sentPing.Value(); got != want {
-		t.Fatalf("sent_ping = %d; want %d", got, want)
+	want := lt.ts.s.gotPong.Value() + 1
+	ping, _ := recvPing(t, c)
+	if err := c.c.SendPong(ping); err != nil {
+		t.Fatal(err)
 	}
+	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
+	return ping
 }
 
 func TestProbeClosesDeadConnection(t *testing.T) {
-	lt := newLivenessTest(t, probeOn)
+	lt := newLivenessTest(t)
 	w := newTestWatcher(t, lt.ts, "watcher")
 	w.wantPresent(t, w.pub)
 	peer := newRegularClient(t, lt.ts, "peer")
 	w.wantPresent(t, peer.pub)
 	c := newAckingClient(t, lt.ts, "agent")
 	w.wantPresent(t, c.pub)
-	lt.answerPings(t, c, 10*time.Second, 2)
 
-	// The connection dies without a close, and 4 seconds later another
-	// server reports the client.
+	// The connection dies without a close, and 4 seconds after the client
+	// connected another server reports the client.
 	lt.clk.Advance(4 * time.Second)
 	other := newRouteFwd("other")
 	lt.ts.s.AddPacketForwarder(c.pub, other)
 	recvPing(t, c)
-	lt.waitReadersIdle(t)
 	lt.clk.Advance(3 * time.Second)
 
 	got := lt.wantSilentClose(t)
@@ -109,95 +90,53 @@ func TestProbeClosesDeadConnection(t *testing.T) {
 }
 
 func TestProbeKeepsHealthyConnection(t *testing.T) {
-	lt := newLivenessTest(t, probeOn)
+	lt := newLivenessTest(t)
 	peer := newRegularClient(t, lt.ts, "peer")
 	c := newAckingClient(t, lt.ts, "agent")
-	lt.answerPings(t, c, 10*time.Second, 2)
 
 	lt.clk.Advance(4 * time.Second)
 	lt.ts.s.AddPacketForwarder(c.pub, newRouteFwd("other"))
-	ping, _ := recvPing(t, c)
-	if err := c.c.SendPong(ping); err != nil {
-		t.Fatal(err)
-	}
-	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 3)
+	answerPing(t, lt, c)
 	lt.clk.Advance(3 * time.Second)
 	waitSendLoopIdle(t, peer, c)
-	lt.wantNoSilentClose(t)
 
-	lt.answerPings(t, c, 3*time.Second, 1)
-	lt.answerPings(t, c, 10*time.Second, 2)
 	lt.wantNoSilentClose(t)
+	lt.wantSentPings(t, 1)
 }
 
 func TestProbeNeedsMatchingPong(t *testing.T) {
-	lt := newLivenessTest(t, probeOn)
+	lt := newLivenessTest(t)
 	peer := newRegularClient(t, lt.ts, "peer")
 	c := newAckingClient(t, lt.ts, "agent")
-	lt.answerPings(t, c, 10*time.Second, 2)
 
 	lt.clk.Advance(4 * time.Second)
 	lt.ts.s.AddPacketForwarder(c.pub, newRouteFwd("other"))
 	ping, _ := recvPing(t, c)
 
-	// Frames the client sent before its connection died arrive late.
-	if err := c.c.Send(peer.pub, []byte("old")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := peer.c.recvTimeout(recvWait); err != nil {
-		t.Fatal(err)
-	}
+	// Frames the client sent before its connection died arrive 1 second
+	// into the probe.
+	lt.clk.Advance(1 * time.Second)
+	sendPacketTo(t, c, peer)
 	stale := ping
 	stale[0]++
 	if err := c.c.SendPong(stale); err != nil {
 		t.Fatal(err)
 	}
-	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 3)
+	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 1)
 	lt.waitReadersIdle(t)
-	lt.clk.Advance(3 * time.Second)
+
+	// When the probe's 3 seconds end, the server has read nothing for only
+	// 2 seconds. It waits 1 second more.
+	lt.clk.Advance(2 * time.Second)
+	waitSendLoopIdle(t, peer, c)
+	lt.wantNoSilentClose(t)
+	lt.clk.Advance(1 * time.Second)
 
 	got := lt.wantSilentClose(t)
 	if got.Reason != SilentCloseProbe || got.SilentFor != 3*time.Second {
 		t.Errorf("silent close = %+v; want reason %q after 3s", got, SilentCloseProbe)
 	}
 	wantConnClosed(t, c)
-}
-
-func TestProbeOffLeavesSilenceCheck(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
-	peer := newRegularClient(t, lt.ts, "peer")
-	c := newAckingClient(t, lt.ts, "agent")
-	lt.answerPings(t, c, 10*time.Second, 2)
-
-	lt.clk.Advance(4 * time.Second)
-	lt.ts.s.AddPacketForwarder(c.pub, newRouteFwd("other"))
-	waitSendLoopIdle(t, peer, c)
-	lt.wantPingsSent(t, 2)
-
-	lt.clk.Advance(6 * time.Second)
-	recvPing(t, c)
-	lt.clk.Advance(10 * time.Second)
-	recvPing(t, c)
-	lt.clk.Advance(10 * time.Second)
-
-	got := lt.wantSilentClose(t)
-	if got.Reason != SilentCloseSilence || got.SilentFor != 30*time.Second {
-		t.Errorf("silent close = %+v; want reason %q after 30s", got, SilentCloseSilence)
-	}
-}
-
-func TestProbeWithoutSilenceCheck(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{ProbeTimeout: 3 * time.Second})
-	c := newAckingClient(t, lt.ts, "agent")
-
-	lt.ts.s.AddPacketForwarder(c.pub, newRouteFwd("other"))
-	recvPing(t, c)
-	lt.clk.Advance(3 * time.Second)
-
-	got := lt.wantSilentClose(t)
-	if got.Reason != SilentCloseProbe || got.SilentFor != 3*time.Second {
-		t.Errorf("silent close = %+v; want reason %q after 3s", got, SilentCloseProbe)
-	}
 }
 
 func TestProbeSkipsClientsThatAreNotChecked(t *testing.T) {
@@ -214,7 +153,7 @@ func TestProbeSkipsClientsThatAreNotChecked(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			lt := newLivenessTest(t, probeOn)
+			lt := newLivenessTest(t)
 			peer := newRegularClient(t, lt.ts, "peer")
 			c := tt.connect(t, lt.ts)
 
@@ -223,14 +162,14 @@ func TestProbeSkipsClientsThatAreNotChecked(t *testing.T) {
 			lt.clk.Advance(3 * time.Second)
 			waitSendLoopIdle(t, peer, c)
 
-			lt.wantPingsSent(t, 0)
+			lt.wantSentPings(t, 0)
 			lt.wantNoSilentClose(t)
 		})
 	}
 }
 
 func TestProbeOnlyForClientsConnectedHere(t *testing.T) {
-	lt := newLivenessTest(t, probeOn)
+	lt := newLivenessTest(t)
 	peer := newRegularClient(t, lt.ts, "peer")
 	c1 := newAckingClient(t, lt.ts, "agent1")
 	c2 := newAckingClient(t, lt.ts, "agent2")
@@ -242,13 +181,9 @@ func TestProbeOnlyForClientsConnectedHere(t *testing.T) {
 	lt.ts.s.AddPacketForwarder(key.NewNode().Public(), other)
 	lt.ts.s.AddPacketForwarder(key.NewNode().Public(), other)
 
-	ping, _ := recvPing(t, c2)
-	if err := c2.c.SendPong(ping); err != nil {
-		t.Fatal(err)
-	}
-	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 1)
+	answerPing(t, lt, c2)
 	waitSendLoopIdle(t, peer, c1)
-	lt.wantPingsSent(t, 1)
+	lt.wantSentPings(t, 1)
 
 	lt.clk.Advance(3 * time.Second)
 	waitSendLoopIdle(t, peer, c1)
@@ -257,7 +192,7 @@ func TestProbeOnlyForClientsConnectedHere(t *testing.T) {
 }
 
 func TestProbeOneAtATime(t *testing.T) {
-	lt := newLivenessTest(t, probeOn)
+	lt := newLivenessTest(t)
 	peer := newRegularClient(t, lt.ts, "peer")
 	c := newAckingClient(t, lt.ts, "agent")
 	first, second := newRouteFwd("first"), newRouteFwd("second")
@@ -268,7 +203,7 @@ func TestProbeOneAtATime(t *testing.T) {
 	// A second report while the first probe is unanswered sends no ping.
 	lt.ts.s.AddPacketForwarder(c.pub, second)
 	waitSendLoopIdle(t, peer, c)
-	lt.wantPingsSent(t, 1)
+	lt.wantSentPings(t, 1)
 
 	if err := c.c.SendPong(ping1); err != nil {
 		t.Fatal(err)
@@ -277,33 +212,24 @@ func TestProbeOneAtATime(t *testing.T) {
 
 	// A repeated report after the answer probes again, with new bytes.
 	lt.ts.s.AddPacketForwarder(c.pub, first)
-	ping2, _ := recvPing(t, c)
-	if ping2 == ping1 {
+	if ping2 := answerPing(t, lt, c); ping2 == ping1 {
 		t.Error("second probe reused the bytes of the first")
 	}
-	if err := c.c.SendPong(ping2); err != nil {
-		t.Fatal(err)
-	}
-	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 2)
 
 	lt.clk.Advance(3 * time.Second)
 	waitSendLoopIdle(t, peer, c)
-	lt.wantPingsSent(t, 2)
+	lt.wantSentPings(t, 2)
 	lt.wantNoSilentClose(t)
 }
 
 func TestProbeTimeoutCountsFromItsOwnPing(t *testing.T) {
-	lt := newLivenessTest(t, probeOn)
+	lt := newLivenessTest(t)
 	peer := newRegularClient(t, lt.ts, "peer")
 	c := newAckingClient(t, lt.ts, "agent")
 	other := newRouteFwd("other")
 
 	lt.ts.s.AddPacketForwarder(c.pub, other)
-	ping, _ := recvPing(t, c)
-	if err := c.c.SendPong(ping); err != nil {
-		t.Fatal(err)
-	}
-	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 1)
+	answerPing(t, lt, c)
 
 	// A second probe starts 2 seconds later and is not answered. The first
 	// probe's 3 seconds end 1 second after that.
@@ -321,11 +247,77 @@ func TestProbeTimeoutCountsFromItsOwnPing(t *testing.T) {
 	}
 }
 
-func TestProbeBlockedReader(t *testing.T) {
-	probeOnly := ClientLiveness{ProbeTimeout: 3 * time.Second}
+func TestProbeTakesOverCheckOfClientWithTraffic(t *testing.T) {
+	lt := newLivenessTest(t)
+	peer := newRegularClient(t, lt.ts, "peer")
+	c := newAckingClient(t, lt.ts, "agent")
 
+	// The tick at 10 seconds pings the client and gives it 15 seconds.
+	sendPacketTo(t, peer, c)
+	lt.firstTick(t)
+	recvPing(t, c)
+
+	// Another server reports the client 2 seconds later. The client now
+	// has 3 seconds, and has to send the probe's bytes back.
+	lt.clk.Advance(2 * time.Second)
+	lt.ts.s.AddPacketForwarder(c.pub, newRouteFwd("other"))
+	recvPing(t, c)
+	lt.clk.Advance(3 * time.Second)
+
+	got := lt.wantSilentClose(t)
+	if got.Reason != SilentCloseProbe || got.SilentFor != 15*time.Second {
+		t.Errorf("silent close = %+v; want reason %q after 15s", got, SilentCloseProbe)
+	}
+	lt.wantSentPings(t, 2)
+}
+
+func TestProbeOnSecondConnectionWithSameKey(t *testing.T) {
+	t.Run("DeadOldConnectionIsClosed", func(t *testing.T) {
+		lt := newLivenessTest(t)
+		peer := newRegularClient(t, lt.ts, "peer")
+		priv := key.NewNode()
+		old := newPingClient(t, lt.ts, "old", priv, CanAckPings(true))
+
+		// The old connection dies without a close and the client connects
+		// again to the same server.
+		lt.clk.Advance(4 * time.Second)
+		fresh := newPingClient(t, lt.ts, "fresh", priv, CanAckPings(true))
+		recvPing(t, old)
+		lt.clk.Advance(3 * time.Second)
+
+		got := lt.wantSilentClose(t)
+		if got.Key != priv.Public() || got.Reason != SilentCloseProbe || got.SilentFor != 7*time.Second {
+			t.Errorf("silent close = %+v; want the old connection, reason %q after 7s", got, SilentCloseProbe)
+		}
+		wantConnClosed(t, old)
+		waitExpvar(t, "dup_client_keys", &lt.ts.s.dupClientKeys, 0)
+		sendPacketTo(t, peer, fresh)
+		lt.wantSentPings(t, 1)
+	})
+
+	t.Run("HealthyOldConnectionsAreKept", func(t *testing.T) {
+		lt := newLivenessTest(t)
+		peer := newRegularClient(t, lt.ts, "peer")
+		priv := key.NewNode()
+		first := newPingClient(t, lt.ts, "first", priv, CanAckPings(true))
+		second := newPingClient(t, lt.ts, "second", priv, CanAckPings(true))
+		answerPing(t, lt, first)
+
+		// A third connection probes both older ones.
+		third := newPingClient(t, lt.ts, "third", priv, CanAckPings(true))
+		answerPing(t, lt, first)
+		answerPing(t, lt, second)
+
+		lt.clk.Advance(3 * time.Second)
+		sendPacketTo(t, peer, third)
+		lt.wantNoSilentClose(t)
+		lt.wantSentPings(t, 3)
+	})
+}
+
+func TestProbeBlockedReader(t *testing.T) {
 	t.Run("HealthyClientIsKept", func(t *testing.T) {
-		lt := newLivenessTest(t, probeOnly)
+		lt := newLivenessTest(t)
 		peer := newRegularClient(t, lt.ts, "peer")
 		c := newAckingClient(t, lt.ts, "agent")
 		other := newRouteFwd("other")
@@ -349,14 +341,11 @@ func TestProbeBlockedReader(t *testing.T) {
 		lt.clk.Advance(3 * time.Second)
 		waitSendLoopIdle(t, peer, c)
 		lt.wantNoSilentClose(t)
-
-		lt.ts.s.AddPacketForwarder(c.pub, other)
-		recvPing(t, c)
-		lt.wantPingsSent(t, 2)
+		lt.wantSentPings(t, 1)
 	})
 
 	t.Run("DeadClientIsClosedAfterTheReaderReturns", func(t *testing.T) {
-		lt := newLivenessTest(t, probeOnly)
+		lt := newLivenessTest(t)
 		peer := newRegularClient(t, lt.ts, "peer")
 		c := newAckingClient(t, lt.ts, "agent")
 
@@ -370,8 +359,8 @@ func TestProbeBlockedReader(t *testing.T) {
 		unblock()
 		lt.clk.Advance(3 * time.Second)
 		got := lt.wantSilentClose(t)
-		if got.Reason != SilentCloseProbe || got.SilentFor != 6*time.Second {
-			t.Errorf("silent close = %+v; want reason %q after 6s", got, SilentCloseProbe)
+		if got.Reason != SilentCloseProbe || got.SilentFor != 3*time.Second {
+			t.Errorf("silent close = %+v; want reason %q after 3s", got, SilentCloseProbe)
 		}
 		wantConnClosed(t, c)
 	})
