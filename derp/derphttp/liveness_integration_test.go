@@ -22,31 +22,18 @@ import (
 	"tailscale.com/types/logger"
 )
 
-// These tests use real sockets and the real clock, so they only assert that
-// something happens before eventuallyWait. The exact times are tested in
-// package derp on a fake clock.
+// These tests use real sockets, the real clock and the server's own
+// timeouts, so they only assert that something happens before
+// eventuallyWait. The exact times are tested in package derp on a fake
+// clock.
 const (
-	eventuallyWait = 30 * time.Second
+	// A dead connection with traffic is closed up to 35 seconds after the
+	// first packet: 20 seconds to the first tick and 15 to answer.
+	eventuallyWait = 60 * time.Second
 	eventuallyStep = 25 * time.Millisecond
-)
 
-var (
-	meshProbeOn = derp.ClientLiveness{
-		PingInterval: 100 * time.Millisecond,
-		ReadTimeout:  time.Second,
-		ProbeTimeout: 300 * time.Millisecond,
-	}
-	// With this read timeout only the probe can close a connection during
-	// a test.
-	meshProbeOnly = derp.ClientLiveness{
-		PingInterval: 100 * time.Millisecond,
-		ReadTimeout:  time.Hour,
-		ProbeTimeout: 300 * time.Millisecond,
-	}
-	meshProbeOff = derp.ClientLiveness{
-		PingInterval: 100 * time.Millisecond,
-		ReadTimeout:  time.Second,
-	}
+	// probeWait is longer than the 3 seconds a client has to answer a probe.
+	probeWait = 4 * time.Second
 )
 
 func eventually(t *testing.T, what string, cond func() bool) {
@@ -113,7 +100,7 @@ func (m *meshServer) serveWebsocket(w http.ResponseWriter, r *http.Request) {
 
 // newMesh starts one server per name and connects each of them to all the
 // others.
-func newMesh(t *testing.T, liveness derp.ClientLiveness, names ...string) []*meshServer {
+func newMesh(t *testing.T, names ...string) []*meshServer {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -123,15 +110,11 @@ func newMesh(t *testing.T, liveness derp.ClientLiveness, names ...string) []*mes
 		m := &meshServer{name: name, routes: map[key.NodePublic]int{}}
 		m.srv = derp.NewServer(key.NewNode(), logger.Discard)
 		m.srv.SetMeshKey("mesh-key")
-		cfg := liveness
-		cfg.OnSilentClose = func(e derp.SilentClose) {
+		m.srv.SetOnSilentClose(func(e derp.SilentClose) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			m.closes = append(m.closes, e)
-		}
-		if err := m.srv.SetClientLiveness(cfg); err != nil {
-			t.Fatal(err)
-		}
+		})
 		t.Cleanup(func() { m.srv.Close() })
 
 		relay := Handler(m.srv)
@@ -192,8 +175,8 @@ func newMesh(t *testing.T, liveness derp.ClientLiveness, names ...string) []*mes
 	return servers
 }
 
-// meshAgent is a client that answers pings and reconnects by itself, as a
-// workspace agent does.
+// meshAgent is a client that reconnects by itself, as a workspace agent
+// does.
 type meshAgent struct {
 	pub key.NodePublic
 	c   *Client
@@ -202,19 +185,24 @@ type meshAgent struct {
 	got map[string]bool
 }
 
-func newMeshAgent(t *testing.T, url string, forceWebsockets bool) *meshAgent {
-	t.Helper()
-	return newMeshAgentWithKey(t, key.NewNode(), url, forceWebsockets)
+type agentOpts struct {
+	priv       key.NodePrivate // a new key if zero
+	websockets bool
+	noPongs    bool // the client does not say it answers pings, as an old client
 }
 
-func newMeshAgentWithKey(t *testing.T, priv key.NodePrivate, url string, forceWebsockets bool) *meshAgent {
+func newMeshAgent(t *testing.T, url string, opts agentOpts) *meshAgent {
 	t.Helper()
+	priv := opts.priv
+	if priv.IsZero() {
+		priv = key.NewNode()
+	}
 	c, err := NewClient(priv, url, logger.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.SetCanAckPings(true)
-	c.ForceWebsockets = forceWebsockets
+	c.SetCanAckPings(!opts.noPongs)
+	c.ForceWebsockets = opts.websockets
 	t.Cleanup(func() { c.Close() })
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
@@ -297,12 +285,13 @@ func wantSilentCloses(t *testing.T, m *meshServer, want int) {
 }
 
 func TestMeshCleanCloseThenReconnectToAnotherServer(t *testing.T) {
-	servers := newMesh(t, meshProbeOn, "A", "B", "C")
+	t.Parallel()
+	servers := newMesh(t, "A", "B", "C")
 	a, b := servers[0], servers[1]
 	proxy := newFreezeProxy(t)
 
 	proxy.route(a.addr)
-	agent := newMeshAgent(t, proxy.url(), false)
+	agent := newMeshAgent(t, proxy.url(), agentOpts{})
 	first := proxy.nextConn(t)
 	wantBackend(t, first, a)
 	wantAllReach(t, servers, agent)
@@ -318,26 +307,25 @@ func TestMeshCleanCloseThenReconnectToAnotherServer(t *testing.T) {
 }
 
 func TestMeshFrozenConnectionThenReconnectToAnotherServer(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		servers    []string
-		liveness   derp.ClientLiveness
 		websockets bool
-		wantReason derp.SilentCloseReason
 	}{
-		{"ThreeServersProbeOn", []string{"A", "B", "C"}, meshProbeOnly, false, derp.SilentCloseProbe},
-		{"ThreeServersProbeOff", []string{"A", "B", "C"}, meshProbeOff, false, derp.SilentCloseSilence},
-		{"TwoServers", []string{"A", "B"}, meshProbeOnly, false, derp.SilentCloseProbe},
-		{"WebSocket", []string{"A", "B", "C"}, meshProbeOnly, true, derp.SilentCloseProbe},
+		{"ThreeServers", []string{"A", "B", "C"}, false},
+		{"TwoServers", []string{"A", "B"}, false},
+		{"WebSocket", []string{"A", "B", "C"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			servers := newMesh(t, tt.liveness, tt.servers...)
+			t.Parallel()
+			servers := newMesh(t, tt.servers...)
 			a, b := servers[0], servers[1]
 			proxy := newFreezeProxy(t)
 
 			proxy.route(a.addr)
-			agent := newMeshAgent(t, proxy.url(), tt.websockets)
+			agent := newMeshAgent(t, proxy.url(), agentOpts{websockets: tt.websockets})
 			first := proxy.nextConn(t)
 			wantBackend(t, first, a)
 			wantAllReach(t, servers, agent)
@@ -352,8 +340,8 @@ func TestMeshFrozenConnectionThenReconnectToAnotherServer(t *testing.T) {
 
 			wantAllReach(t, servers, agent)
 			wantSilentCloses(t, a, 1)
-			if got := a.silentCloses()[0]; got.Key != agent.pub || got.Reason != tt.wantReason {
-				t.Errorf("server A reported %+v; want the agent with reason %q", got, tt.wantReason)
+			if got := a.silentCloses()[0]; got.Key != agent.pub || got.Reason != derp.SilentCloseProbe {
+				t.Errorf("server A reported %+v; want the agent with reason %q", got, derp.SilentCloseProbe)
 			}
 			for _, m := range servers[1:] {
 				wantSilentCloses(t, m, 0)
@@ -362,23 +350,90 @@ func TestMeshFrozenConnectionThenReconnectToAnotherServer(t *testing.T) {
 	}
 }
 
-func TestMeshFrozenConnectionThatIsNeverReplaced(t *testing.T) {
-	servers := newMesh(t, meshProbeOff, "A", "B", "C")
+func TestMeshFrozenConnectionThenReconnectToTheSameServer(t *testing.T) {
+	t.Parallel()
+	servers := newMesh(t, "A", "B", "C")
 	a := servers[0]
 	proxy := newFreezeProxy(t)
 
 	proxy.route(a.addr)
-	agent := newMeshAgent(t, proxy.url(), false)
+	agent := newMeshAgent(t, proxy.url(), agentOpts{})
+	first := proxy.nextConn(t)
+	wantBackend(t, first, a)
+	wantAllReach(t, servers, agent)
+
+	first.freeze()
+	first.dropClient()
+	wantBackend(t, proxy.nextConn(t), a)
+
+	wantAllReach(t, servers, agent)
+	eventually(t, "server A closes the first connection", func() bool {
+		return len(a.silentCloses()) == 1
+	})
+	if got := a.silentCloses()[0]; got.Key != agent.pub || got.Reason != derp.SilentCloseProbe {
+		t.Errorf("server A reported %+v; want the agent with reason %q", got, derp.SilentCloseProbe)
+	}
+	if !a.srv.IsClientConnectedForTest(agent.pub) {
+		t.Error("server A has no connection for the agent")
+	}
+	for _, m := range servers[1:] {
+		wantSilentCloses(t, m, 0)
+	}
+}
+
+func TestMeshServerWithoutTheClientUsesTheNewestRoute(t *testing.T) {
+	t.Parallel()
+	servers := newMesh(t, "A", "B", "C")
+	a, b, c := servers[0], servers[1], servers[2]
+	proxy := newFreezeProxy(t)
+
+	// This client does not answer pings, so server A never checks its
+	// connection and keeps the frozen one.
+	proxy.route(a.addr)
+	agent := newMeshAgent(t, proxy.url(), agentOpts{noPongs: true})
+	first := proxy.nextConn(t)
+	wantBackend(t, first, a)
+	wantAllReach(t, servers, agent)
+
+	proxy.route(b.addr)
+	first.freeze()
+	first.dropClient()
+	wantBackend(t, proxy.nextConn(t), b)
+
+	// Server C has two routes for the client, through A and through B.
+	// The packet arrives only if C uses the one through B.
+	wantAllReach(t, []*meshServer{b, c}, agent)
+	time.Sleep(probeWait)
+	wantAllReach(t, []*meshServer{b, c}, agent)
+
+	if !a.srv.IsClientConnectedForTest(agent.pub) {
+		t.Error("server A closed the connection of a client that does not answer pings")
+	}
+	for _, m := range servers {
+		wantSilentCloses(t, m, 0)
+	}
+}
+
+func TestMeshFrozenConnectionThatIsNeverReplaced(t *testing.T) {
+	t.Parallel()
+	servers := newMesh(t, "A", "B", "C")
+	a := servers[0]
+	proxy := newFreezeProxy(t)
+
+	proxy.route(a.addr)
+	agent := newMeshAgent(t, proxy.url(), agentOpts{})
 	first := proxy.nextConn(t)
 	wantBackend(t, first, a)
 	wantAllReach(t, servers, agent)
 
 	// The agent is gone for good: its connection freezes and it never
-	// connects again.
+	// connects again. Server A only checks a connection it sends packets
+	// to, so a sender keeps trying to reach the agent.
 	first.freeze()
 	agent.c.Close()
 
 	eventually(t, "server A has no connection for the agent", func() bool {
+		a.sender.Send(agent.pub, []byte("anyone there"))
 		return !a.srv.IsClientConnectedForTest(agent.pub)
 	})
 	for _, m := range servers[1:] {
@@ -393,18 +448,19 @@ func TestMeshFrozenConnectionThatIsNeverReplaced(t *testing.T) {
 }
 
 func TestMeshHealthyConnectionSurvivesProbe(t *testing.T) {
-	servers := newMesh(t, meshProbeOnly, "A", "B", "C")
+	t.Parallel()
+	servers := newMesh(t, "A", "B", "C")
 	a, b := servers[0], servers[1]
 
 	// Two live clients use one key, one on A and one on B. A probes its
 	// own connection when B reports the key, and the client answers.
 	priv := key.NewNode()
-	onA := newMeshAgentWithKey(t, priv, a.url, false)
+	onA := newMeshAgent(t, a.url, agentOpts{priv: priv})
 	eventually(t, "server B has a route for the client", func() bool { return b.hasRoute(onA.pub) })
-	newMeshAgentWithKey(t, priv, b.url, false)
+	newMeshAgent(t, b.url, agentOpts{priv: priv})
 	eventually(t, "server A has a route for the client", func() bool { return a.hasRoute(onA.pub) })
 
-	time.Sleep(3 * meshProbeOnly.ProbeTimeout)
+	time.Sleep(probeWait)
 	for _, m := range []*meshServer{a, b} {
 		wantSilentCloses(t, m, 0)
 		if !m.srv.IsClientConnectedForTest(onA.pub) {
@@ -414,12 +470,13 @@ func TestMeshHealthyConnectionSurvivesProbe(t *testing.T) {
 }
 
 func TestMeshAgentMovesAwayAndComesBack(t *testing.T) {
-	servers := newMesh(t, meshProbeOn, "A", "B", "C")
+	t.Parallel()
+	servers := newMesh(t, "A", "B", "C")
 	a, b, c := servers[0], servers[1], servers[2]
 	proxy := newFreezeProxy(t)
 
 	proxy.route(a.addr)
-	agent := newMeshAgent(t, proxy.url(), false)
+	agent := newMeshAgent(t, proxy.url(), agentOpts{})
 	first := proxy.nextConn(t)
 	wantBackend(t, first, a)
 	wantAllReach(t, servers, agent)
@@ -442,9 +499,9 @@ func TestMeshAgentMovesAwayAndComesBack(t *testing.T) {
 	})
 	wantAllReach(t, servers, agent)
 
-	// The third connection is healthy. It must still be there after more
-	// than the read timeout and the probe timeout have passed.
-	time.Sleep(meshProbeOn.ReadTimeout + meshProbeOn.ProbeTimeout)
+	// The third connection is healthy. It must still be there after a
+	// probe would have closed it.
+	time.Sleep(probeWait)
 	wantAllReach(t, servers, agent)
 	if !a.srv.IsClientConnectedForTest(agent.pub) {
 		t.Error("server A has no connection for the agent")
@@ -458,8 +515,9 @@ func TestMeshAgentMovesAwayAndComesBack(t *testing.T) {
 }
 
 func TestMeshManyAgentsMoveAtOnce(t *testing.T) {
+	t.Parallel()
 	const onA, onB = 20, 5
-	servers := newMesh(t, meshProbeOn, "A", "B", "C")
+	servers := newMesh(t, "A", "B", "C")
 	a, b := servers[0], servers[1]
 	proxy := newFreezeProxy(t)
 
@@ -467,14 +525,14 @@ func TestMeshManyAgentsMoveAtOnce(t *testing.T) {
 	var conns []*proxiedConn
 	proxy.route(a.addr)
 	for range onA {
-		agents = append(agents, newMeshAgent(t, proxy.url(), false))
+		agents = append(agents, newMeshAgent(t, proxy.url(), agentOpts{}))
 		c := proxy.nextConn(t)
 		wantBackend(t, c, a)
 		conns = append(conns, c)
 	}
 	proxy.route(b.addr)
 	for range onB {
-		agents = append(agents, newMeshAgent(t, proxy.url(), false))
+		agents = append(agents, newMeshAgent(t, proxy.url(), agentOpts{}))
 		wantBackend(t, proxy.nextConn(t), b)
 	}
 	wantAllReach(t, servers, agents...)
