@@ -168,8 +168,8 @@ func setLivenessJitter(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { livenessJitter = old })
 }
 
-func (lt *livenessTest) silentCloses() int64 {
-	return lt.ts.s.silentCloses.Get(string(SilentCloseSilence)).Value()
+func (lt *livenessTest) silentCloses(reason SilentCloseReason) int64 {
+	return lt.ts.s.silentCloses.Get(string(reason)).Value()
 }
 
 func (lt *livenessTest) wantNoSilentClose(t *testing.T) {
@@ -179,8 +179,10 @@ func (lt *livenessTest) wantNoSilentClose(t *testing.T) {
 		t.Fatalf("unexpected silent close: %+v", e)
 	default:
 	}
-	if n := lt.silentCloses(); n != 0 {
-		t.Fatalf("silent closes = %d; want 0", n)
+	for _, reason := range []SilentCloseReason{SilentCloseSilence, SilentCloseProbe} {
+		if n := lt.silentCloses(reason); n != 0 {
+			t.Fatalf("silent closes for %s = %d; want 0", reason, n)
+		}
 	}
 }
 
@@ -388,7 +390,7 @@ func TestLivenessDeadClientWithTrafficIsClosed(t *testing.T) {
 	}
 	wantConnClosed(t, c)
 	w.wantGone(t, c.pub)
-	if n := lt.silentCloses(); n != 1 {
+	if n := lt.silentCloses(SilentCloseSilence); n != 1 {
 		t.Errorf("silent closes = %d; want 1", n)
 	}
 	lt.wantSentPings(t, 1)
@@ -500,6 +502,14 @@ func TestLivenessPongsDoNotChangeActiveDuplicate(t *testing.T) {
 			second := newPingClient(t, lt.ts, "second", priv, CanAckPings(true))
 			waitExpvar(t, "dup_client_keys", &lt.ts.s.dupClientKeys, 1)
 			sendPacketTo(t, peer, second)
+
+			// The server probes the first connection when the second one
+			// connects.
+			probe, _ := recvPing(t, first)
+			if err := first.c.SendPong(probe); err != nil {
+				t.Fatal(err)
+			}
+			waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 1)
 
 			// Both connections are alive and answer. The first one answers
 			// last.
@@ -672,7 +682,7 @@ func TestLivenessCheckTimeoutWaitsForTheReader(t *testing.T) {
 	defer s.Close()
 	s.clock = clk
 	c := &sclient{s: s, connectedAt: clk.Now()}
-	c.checkOpen.Store(true)
+	c.check.Store(&livenessCheck{reason: SilentCloseSilence})
 
 	wantTimerAfter := func(d time.Duration) {
 		t.Helper()

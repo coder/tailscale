@@ -358,6 +358,7 @@ func NewServer(privateKey key.NodePrivate, logf logger.Logf) *Server {
 
 	// Create the label now so the counter reads zero before the first close.
 	s.silentCloses.Get(string(SilentCloseSilence))
+	s.silentCloses.Get(string(SilentCloseProbe))
 	return s
 }
 
@@ -384,6 +385,11 @@ const (
 	// answerTimeout is how long a pinged client may send nothing before
 	// the server closes its connection.
 	answerTimeout = 15 * time.Second
+	// probeTimeout is how long a client has to answer the ping the server
+	// sends it when the same client shows up somewhere else. It is short
+	// because a healthy client answers at once, and packets for the client
+	// are lost until a dead connection is closed.
+	probeTimeout = 3 * time.Second
 )
 
 // SilentClose describes a connection the server closed because the client
@@ -400,6 +406,11 @@ type SilentCloseReason string
 
 // SilentCloseSilence means the client sent nothing after a ping.
 const SilentCloseSilence SilentCloseReason = "silence"
+
+// SilentCloseProbe means the client connected again, to this server or to
+// another one in the mesh, and its older connection did not answer the ping
+// that followed.
+const SilentCloseProbe SilentCloseReason = "probe"
 
 // SetOnSilentClose sets a function the server calls once for each
 // connection it closes because the client went silent. The function must
@@ -567,6 +578,7 @@ func (s *Server) registerClient(c *sclient) {
 		s.dupClientConnTotal.Add(1)
 		old := set.ActiveClient()
 		old.isDup.Store(true)
+		old.requestProbe()
 		c.isDup.Store(true)
 		s.clients[c.key] = &dupClientSet{
 			last: c,
@@ -581,6 +593,9 @@ func (s *Server) registerClient(c *sclient) {
 		s.dupClientConns.Add(1)     // the gauge
 		s.dupClientConnTotal.Add(1) // the counter
 		c.isDup.Store(true)
+		for old := range set.set {
+			old.requestProbe()
+		}
 		set.set[c] = true
 		set.last = c
 		set.sendHistory = append(set.sendHistory, c)
@@ -764,6 +779,7 @@ func (s *Server) accept(ctx context.Context, nc Conn, brw *bufio.ReadWriter, rem
 		sendQueue:      make(chan pkt, perClientSendQueueDepth),
 		discoSendQueue: make(chan pkt, perClientSendQueueDepth),
 		sendPongCh:     make(chan [8]byte, 1),
+		probeCh:        make(chan struct{}, 1),
 		peerGone:       make(chan peerGoneMsg),
 		canMesh:        canMesh,
 		peerGoneLim:    rate.NewLimiter(rate.Every(time.Second), 3),
@@ -863,7 +879,11 @@ func (c *sclient) run(ctx context.Context) error {
 		}
 		c.handling.Store(true)
 		c.noteRecv(c.s.clock.Now())
-		c.checkOpen.Store(false)
+		// A frame the client sent before its connection died can arrive
+		// late, so only the matching pong answers a probe.
+		if ck := c.check.Load(); ck != nil && ck.reason == SilentCloseSilence {
+			c.check.CompareAndSwap(ck, nil)
+		}
 		switch ft {
 		case frameNotePreferred:
 			err = c.handleFrameNotePreferred(ft, fl)
@@ -901,8 +921,18 @@ func (c *sclient) handleUnknownFrame(ft frameType, fl uint32) error {
 
 func (c *sclient) handleFramePong(ft frameType, fl uint32) error {
 	c.s.gotPong.Add(1)
-	_, err := io.CopyN(io.Discard, c.br, int64(fl))
-	return err
+	var data [8]byte
+	if fl != uint32(len(data)) {
+		_, err := io.CopyN(io.Discard, c.br, int64(fl))
+		return err
+	}
+	if _, err := io.ReadFull(c.br, data[:]); err != nil {
+		return err
+	}
+	if ck := c.check.Load(); ck != nil && ck.data == data {
+		c.check.CompareAndSwap(ck, nil)
+	}
+	return nil
 }
 
 func (c *sclient) handleFrameNotePreferred(ft frameType, fl uint32) error {
@@ -1440,9 +1470,12 @@ type sclient struct {
 	// handling is true while the reader handles a frame.
 	handling atomic.Bool
 
-	// checkOpen is true from the server's ping until the client's next
-	// frame. The sender sets it and the reader clears it.
-	checkOpen atomic.Bool
+	// check is the ping the client has not answered yet, or nil. The sender
+	// sets it and the reader clears it.
+	check atomic.Pointer[livenessCheck]
+
+	// probeCh asks the sender to probe the client.
+	probeCh chan struct{}
 
 	// Owned by sender, not thread-safe.
 	bw             *lazyBufioWriter
@@ -1602,6 +1635,9 @@ func (c *sclient) sendLoop(ctx context.Context) error {
 		case <-livenessTickChannel:
 			werr = c.onLivenessTick(livenessTicker)
 			continue
+		case <-c.probeCh:
+			werr = c.startCheck(SilentCloseProbe)
+			continue
 		case <-c.checkTimeout:
 			werr = c.onCheckTimeout()
 			continue
@@ -1635,6 +1671,8 @@ func (c *sclient) sendLoop(ctx context.Context) error {
 			werr = c.sendKeepAlive()
 		case <-livenessTickChannel:
 			werr = c.onLivenessTick(livenessTicker)
+		case <-c.probeCh:
+			werr = c.startCheck(SilentCloseProbe)
 		case <-c.checkTimeout:
 			werr = c.onCheckTimeout()
 		}
@@ -1665,7 +1703,7 @@ func (c *sclient) onLivenessTick(tick tstime.TickerController) error {
 		tick.Reset(livenessTick)
 		c.tickOnInterval = true
 	}
-	if !c.sentSinceTick || c.checkOpen.Load() {
+	if !c.sentSinceTick || c.check.Load() != nil {
 		return nil
 	}
 	// A reader that is handling a frame cannot read the client's answer.
@@ -1674,31 +1712,71 @@ func (c *sclient) onLivenessTick(tick tstime.TickerController) error {
 		return nil
 	}
 	c.sentSinceTick = false
-	c.checkOpen.Store(true)
-	c.startCheckTimer(answerTimeout)
-	return c.sendPing()
+	return c.startCheck(SilentCloseSilence)
 }
 
-// onCheckTimeout closes the connection if the client sent nothing since the
-// ping, and the reader spent the whole of answerTimeout waiting for it.
+// livenessCheck is a ping the client has not answered yet.
+type livenessCheck struct {
+	data   [8]byte
+	reason SilentCloseReason
+}
+
+func (ck *livenessCheck) timeout() time.Duration {
+	if ck.reason == SilentCloseProbe {
+		return probeTimeout
+	}
+	return answerTimeout
+}
+
+// requestProbe asks the sender to probe the client. It must not block,
+// because the caller holds s.mu.
+func (c *sclient) requestProbe() {
+	if !c.checksLiveness() {
+		return
+	}
+	select {
+	case c.probeCh <- struct{}{}:
+	default:
+	}
+}
+
+// startCheck pings the client and starts the timer for its answer.
+func (c *sclient) startCheck(reason SilentCloseReason) error {
+	// A probe replaces a check that a tick started, because it is the
+	// stricter and shorter of the two. Otherwise one check is open at a time.
+	if cur := c.check.Load(); cur != nil && (cur.reason == SilentCloseProbe || reason != SilentCloseProbe) {
+		return nil
+	}
+	ck := &livenessCheck{reason: reason}
+	if _, err := crand.Read(ck.data[:]); err != nil {
+		return err
+	}
+	c.check.Store(ck)
+	c.startCheckTimer(ck.timeout())
+	return c.sendPing(ck.data)
+}
+
+// onCheckTimeout closes the connection if the client did not answer the
+// check, and the reader spent the whole timeout waiting for the answer.
 func (c *sclient) onCheckTimeout() error {
 	c.checkTimeout = nil
-	if !c.checkOpen.Load() {
+	ck := c.check.Load()
+	if ck == nil {
 		return nil
 	}
 	// The client's answer may be waiting unread while the reader handles an
 	// earlier frame, or may have had too little time since the reader
 	// finished one. Closing now could close a healthy client.
 	if c.handling.Load() {
-		c.startCheckTimer(answerTimeout)
+		c.startCheckTimer(ck.timeout())
 		return nil
 	}
 	silent := c.silentFor(c.s.clock.Now())
-	if silent < answerTimeout {
-		c.startCheckTimer(answerTimeout - silent)
+	if silent < ck.timeout() {
+		c.startCheckTimer(ck.timeout() - silent)
 		return nil
 	}
-	return c.closeSilent(SilentCloseSilence, silent)
+	return c.closeSilent(ck.reason, silent)
 }
 
 func (c *sclient) startCheckTimer(d time.Duration) {
@@ -1764,11 +1842,7 @@ func (c *sclient) sendPong(data [8]byte) error {
 }
 
 // sendPing sends a ping frame, without flushing.
-func (c *sclient) sendPing() error {
-	var data [8]byte
-	if _, err := crand.Read(data[:]); err != nil {
-		return err
-	}
+func (c *sclient) sendPing(data [8]byte) error {
 	c.s.sentPing.Add(1)
 	c.setWriteDeadline()
 	if err := writeFrameHeader(c.bw.bw(), framePing, uint32(len(data))); err != nil {
@@ -1893,24 +1967,24 @@ func (c *sclient) sendPacket(srcKey key.NodePublic, contents []byte) (err error)
 func (s *Server) AddPacketForwarder(dst key.NodePublic, fwd PacketForwarder) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Another server says it has this client. If this server still holds a
+	// connection for it, that connection may be dead, so it is probed.
+	if set, ok := s.clients[dst]; ok {
+		set.ForeachClient((*sclient).requestProbe)
+	}
 	if prev, ok := s.clientsMesh[dst]; ok {
 		if prev == fwd {
 			// Duplicate registration of same forwarder. Ignore.
 			return
 		}
 		if m, ok := prev.(*multiForwarder); ok {
-			if _, ok := m.all[fwd]; ok {
-				// Duplicate registration of same forwarder in set; ignore.
-				return
-			}
 			m.add(fwd)
 			return
 		}
 		if prev != nil {
 			// Otherwise, the existing value is not a set,
 			// not a dup, and not local-only (nil) so make
-			// it a set. `prev` existed first, so will have higher
-			// priority.
+			// it a set. fwd was reported last, so it is preferred.
 			fwd = newMultiForwarder(prev, fwd)
 			s.multiForwarderCreated.Add(1)
 		}
@@ -1959,39 +2033,38 @@ func (s *Server) RemovePacketForwarder(dst key.NodePublic, fwd PacketForwarder) 
 }
 
 // multiForwarder is a PacketForwarder that represents a set of
-// forwarding options. It's used in the rare cases that a client is
-// connected to multiple DERP nodes in a region. That shouldn't really
-// happen except for perhaps during brief moments while the client is
-// reconfiguring, in which case we don't want to forget where the
-// client is. The map value is unique connection number; the lowest
-// one has been seen the longest. It's used to make sure we forward
-// packets consistently to the same node and don't pick randomly.
+// forwarding options. It's used when a client is connected to multiple
+// DERP nodes in a region. That happens while the client is
+// reconfiguring, and also when one node still holds a connection that
+// died without a close after the client connected to another node.
+//
+// The node that reported the client last is preferred. A client that
+// connects again is on the node that reports it, while an older report
+// may be for a dead connection. The map value is a number that grows
+// with each report.
 type multiForwarder struct {
 	fwd syncs.AtomicValue[PacketForwarder] // preferred forwarder.
-	all map[PacketForwarder]uint8          // all forwarders, protected by s.mu.
+	all map[PacketForwarder]uint64         // all forwarders, protected by s.mu.
+	seq uint64                             // highest number in all, protected by s.mu.
 }
 
 // newMultiForwarder creates a new multiForwarder.
-// The first PacketForwarder passed to this function will be the preferred one.
+// The last PacketForwarder passed to this function will be the preferred one.
 func newMultiForwarder(fwds ...PacketForwarder) *multiForwarder {
-	f := &multiForwarder{all: make(map[PacketForwarder]uint8)}
-	f.fwd.Store(fwds[0])
-	for idx, fwd := range fwds {
-		f.all[fwd] = uint8(idx)
+	f := &multiForwarder{all: make(map[PacketForwarder]uint64)}
+	for _, fwd := range fwds {
+		f.add(fwd)
 	}
 	return f
 }
 
-// add adds a new forwarder to the map with a connection number that
-// is higher than the existing ones.
+// add adds a forwarder and makes it the preferred one. A forwarder
+// that is already in the map is moved to the front, because a repeated
+// report means the client connected to that node again.
 func (f *multiForwarder) add(fwd PacketForwarder) {
-	var max uint8
-	for _, v := range f.all {
-		if v > max {
-			max = v
-		}
-	}
-	f.all[fwd] = max + 1
+	f.seq++
+	f.all[fwd] = f.seq
+	f.fwd.Store(fwd)
 }
 
 // deleteLocked removes a packet forwarder from the map. It expects Server.mu to be held.
@@ -2000,18 +2073,18 @@ func (f *multiForwarder) deleteLocked(fwd PacketForwarder) (_ PacketForwarder, i
 	delete(f.all, fwd)
 
 	if fwd == f.fwd.Load() {
-		// The preferred forwarder has been removed, choose a new one
-		// based on the lowest index.
-		var lowestfwd PacketForwarder
-		var lowest uint8
+		// The preferred forwarder has been removed, choose the one
+		// that was reported last among the rest.
+		var newest PacketForwarder
+		var highest uint64
 		for k, v := range f.all {
-			if lowestfwd == nil || v < lowest {
-				lowestfwd = k
-				lowest = v
+			if newest == nil || v > highest {
+				newest = k
+				highest = v
 			}
 		}
-		if lowestfwd != nil {
-			f.fwd.Store(lowestfwd)
+		if newest != nil {
+			f.fwd.Store(newest)
 		}
 	}
 
