@@ -1978,18 +1978,13 @@ func (s *Server) AddPacketForwarder(dst key.NodePublic, fwd PacketForwarder) {
 			return
 		}
 		if m, ok := prev.(*multiForwarder); ok {
-			if _, ok := m.all[fwd]; ok {
-				// Duplicate registration of same forwarder in set; ignore.
-				return
-			}
 			m.add(fwd)
 			return
 		}
 		if prev != nil {
 			// Otherwise, the existing value is not a set,
 			// not a dup, and not local-only (nil) so make
-			// it a set. `prev` existed first, so will have higher
-			// priority.
+			// it a set. fwd was reported last, so it is preferred.
 			fwd = newMultiForwarder(prev, fwd)
 			s.multiForwarderCreated.Add(1)
 		}
@@ -2038,39 +2033,38 @@ func (s *Server) RemovePacketForwarder(dst key.NodePublic, fwd PacketForwarder) 
 }
 
 // multiForwarder is a PacketForwarder that represents a set of
-// forwarding options. It's used in the rare cases that a client is
-// connected to multiple DERP nodes in a region. That shouldn't really
-// happen except for perhaps during brief moments while the client is
-// reconfiguring, in which case we don't want to forget where the
-// client is. The map value is unique connection number; the lowest
-// one has been seen the longest. It's used to make sure we forward
-// packets consistently to the same node and don't pick randomly.
+// forwarding options. It's used when a client is connected to multiple
+// DERP nodes in a region. That happens while the client is
+// reconfiguring, and also when one node still holds a connection that
+// died without a close after the client connected to another node.
+//
+// The node that reported the client last is preferred. A client that
+// connects again is on the node that reports it, while an older report
+// may be for a dead connection. The map value is a number that grows
+// with each report.
 type multiForwarder struct {
 	fwd syncs.AtomicValue[PacketForwarder] // preferred forwarder.
-	all map[PacketForwarder]uint8          // all forwarders, protected by s.mu.
+	all map[PacketForwarder]uint64         // all forwarders, protected by s.mu.
+	seq uint64                             // highest number in all, protected by s.mu.
 }
 
 // newMultiForwarder creates a new multiForwarder.
-// The first PacketForwarder passed to this function will be the preferred one.
+// The last PacketForwarder passed to this function will be the preferred one.
 func newMultiForwarder(fwds ...PacketForwarder) *multiForwarder {
-	f := &multiForwarder{all: make(map[PacketForwarder]uint8)}
-	f.fwd.Store(fwds[0])
-	for idx, fwd := range fwds {
-		f.all[fwd] = uint8(idx)
+	f := &multiForwarder{all: make(map[PacketForwarder]uint64)}
+	for _, fwd := range fwds {
+		f.add(fwd)
 	}
 	return f
 }
 
-// add adds a new forwarder to the map with a connection number that
-// is higher than the existing ones.
+// add adds a forwarder and makes it the preferred one. A forwarder
+// that is already in the map is moved to the front, because a repeated
+// report means the client connected to that node again.
 func (f *multiForwarder) add(fwd PacketForwarder) {
-	var max uint8
-	for _, v := range f.all {
-		if v > max {
-			max = v
-		}
-	}
-	f.all[fwd] = max + 1
+	f.seq++
+	f.all[fwd] = f.seq
+	f.fwd.Store(fwd)
 }
 
 // deleteLocked removes a packet forwarder from the map. It expects Server.mu to be held.
@@ -2079,18 +2073,18 @@ func (f *multiForwarder) deleteLocked(fwd PacketForwarder) (_ PacketForwarder, i
 	delete(f.all, fwd)
 
 	if fwd == f.fwd.Load() {
-		// The preferred forwarder has been removed, choose a new one
-		// based on the lowest index.
-		var lowestfwd PacketForwarder
-		var lowest uint8
+		// The preferred forwarder has been removed, choose the one
+		// that was reported last among the rest.
+		var newest PacketForwarder
+		var highest uint64
 		for k, v := range f.all {
-			if lowestfwd == nil || v < lowest {
-				lowestfwd = k
-				lowest = v
+			if newest == nil || v > highest {
+				newest = k
+				highest = v
 			}
 		}
-		if lowestfwd != nil {
-			f.fwd.Store(lowestfwd)
+		if newest != nil {
+			f.fwd.Store(newest)
 		}
 	}
 

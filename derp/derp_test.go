@@ -786,14 +786,14 @@ func TestForwarderRegistration(t *testing.T) {
 	s.AddPacketForwarder(u1, testFwd(100))
 	s.AddPacketForwarder(u1, testFwd(100)) // dup to trigger dup path
 	want(map[key.NodePublic]PacketForwarder{
-		u1: newMultiForwarder(testFwd(1), testFwd(100)),
+		u1: newMultiForwarder(testFwd(1), testFwd(100), testFwd(100)),
 	})
 	wantCounter(&s.multiForwarderCreated, 1)
 
 	// Removing a forwarder in a multi set that doesn't exist; does nothing.
 	s.RemovePacketForwarder(u1, testFwd(55))
 	want(map[key.NodePublic]PacketForwarder{
-		u1: newMultiForwarder(testFwd(1), testFwd(100)),
+		u1: newMultiForwarder(testFwd(1), testFwd(100), testFwd(100)),
 	})
 
 	// Removing a forwarder in a multi set that does exist should collapse it away
@@ -913,6 +913,57 @@ func TestMultiForwarder(t *testing.T) {
 		t.Errorf("expected %d messages to be forwarded; got %d", numMsgs, received)
 	}
 }
+
+func TestForwarderReportedLastIsPreferred(t *testing.T) {
+	const a, b, d = testFwd(1), testFwd(2), testFwd(3)
+	type op struct {
+		remove bool
+		fwd    testFwd
+	}
+	add := func(f testFwd) op { return op{fwd: f} }
+	remove := func(f testFwd) op { return op{remove: true, fwd: f} }
+
+	tests := []struct {
+		name string
+		ops  []op
+		want testFwd
+	}{
+		{"OneRoute", []op{add(a)}, a},
+		{"SecondRoute", []op{add(a), add(b)}, b},
+		{"ThirdRoute", []op{add(a), add(b), add(d)}, d},
+		{"RepeatedReportMovesToFront", []op{add(a), add(b), add(a)}, a},
+		{"RepeatedReportOfThePreferredRoute", []op{add(a), add(b), add(b)}, b},
+		{"PreferredRouteRemoved", []op{add(a), add(b), add(d), remove(d)}, b},
+		{"OlderRouteRemoved", []op{add(a), add(b), add(d), remove(a)}, d},
+		{"RemovedDownToOneRoute", []op{add(a), add(b), remove(b)}, a},
+		{"RemovedAfterRepeatedReport", []op{add(a), add(b), add(d), add(a), remove(a)}, d},
+		{"RouteComesBack", []op{add(a), add(b), remove(a), add(a)}, a},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{
+				clients:     make(map[key.NodePublic]clientSet),
+				clientsMesh: map[key.NodePublic]PacketForwarder{},
+			}
+			u := pubAll(1)
+			for _, o := range tt.ops {
+				if o.remove {
+					s.RemovePacketForwarder(u, o.fwd)
+				} else {
+					s.AddPacketForwarder(u, o.fwd)
+				}
+			}
+			got := s.clientsMesh[u]
+			if m, ok := got.(*multiForwarder); ok {
+				got = m.fwd.Load()
+			}
+			if got != PacketForwarder(tt.want) {
+				t.Errorf("preferred forwarder = %#v; want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMetaCert(t *testing.T) {
 	priv := key.NewNode()
 	pub := priv.Public()
