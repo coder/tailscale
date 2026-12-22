@@ -36,6 +36,7 @@ type livenessTest struct {
 type testClock struct {
 	*tstest.Clock
 	tickers       atomic.Int64
+	resets        atomic.Int64
 	beforeAdvance func()
 }
 
@@ -72,12 +73,17 @@ type countedTicker struct {
 	once  sync.Once
 }
 
+func (tc *countedTicker) Reset(d time.Duration) {
+	tc.TickerController.Reset(d)
+	tc.clock.resets.Add(1)
+}
+
 func (tc *countedTicker) Stop() {
 	tc.once.Do(func() { tc.clock.tickers.Add(-1) })
 	tc.TickerController.Stop()
 }
 
-func newLivenessTest(t *testing.T, cfg ClientLiveness) *livenessTest {
+func newLivenessTest(t *testing.T) *livenessTest {
 	t.Helper()
 	setLivenessJitter(t, 0)
 
@@ -89,12 +95,9 @@ func newLivenessTest(t *testing.T, cfg ClientLiveness) *livenessTest {
 	// connects. A ticker created after the clock has moved counts from
 	// the new time, and the tick the test waits for would never come.
 	lt.clk.beforeAdvance = func() { lt.waitTickers(t) }
-	cfg.OnSilentClose = func(e SilentClose) { lt.closes <- e }
 	lt.ts = newTestServerWithSetup(t, context.Background(), func(s *Server) {
 		s.clock = lt.clk
-		if err := s.SetClientLiveness(cfg); err != nil {
-			t.Fatal(err)
-		}
+		s.SetOnSilentClose(func(e SilentClose) { lt.closes <- e })
 	})
 	t.Cleanup(func() { lt.ts.close(t) })
 	return lt
@@ -111,7 +114,7 @@ func (lt *livenessTest) waitTickers(t *testing.T) {
 		for _, set := range s.clients {
 			set.ForeachClient(func(c *sclient) {
 				n++ // keep-alive
-				if s.liveness.PingInterval > 0 && c.checksLiveness() {
+				if c.checksLiveness() {
 					n++
 				}
 			})
@@ -126,6 +129,33 @@ func (lt *livenessTest) waitTickers(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("tickers in use = %d; want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// firstTick advances the clock to the first liveness tick and waits until
+// the send loop of every checked client has handled it. A send loop resets
+// its ticker on the first tick, and the fake clock must not move while it
+// does.
+func (lt *livenessTest) firstTick(t *testing.T) {
+	t.Helper()
+	lt.clk.Advance(livenessTick)
+	var want int64
+	s := lt.ts.s
+	s.mu.Lock()
+	for _, set := range s.clients {
+		set.ForeachClient(func(c *sclient) {
+			if c.checksLiveness() {
+				want++
+			}
+		})
+	}
+	s.mu.Unlock()
+	deadline := time.Now().Add(recvWait)
+	for lt.clk.resets.Load() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("first ticks handled = %d; want %d", lt.clk.resets.Load(), want)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -151,7 +181,7 @@ func (lt *livenessTest) wantNoSilentClose(t *testing.T) {
 	}
 	for _, reason := range []SilentCloseReason{SilentCloseSilence, SilentCloseProbe} {
 		if n := lt.silentCloses(reason); n != 0 {
-			t.Fatalf("silent closes for %q = %d; want 0", reason, n)
+			t.Fatalf("silent closes for %s = %d; want 0", reason, n)
 		}
 	}
 }
@@ -250,159 +280,69 @@ func waitExpvar(t *testing.T, name string, v *expvar.Int, want int64) {
 	}
 }
 
-// answerPings advances the clock by interval the given number of times and
-// answers the ping of each tick.
-func (lt *livenessTest) answerPings(t *testing.T, c *testClient, interval time.Duration, times int) {
+// sendPacketTo sends a packet from one client to another and waits until it
+// arrives. By then the server has written a packet to the receiver.
+func sendPacketTo(t *testing.T, from, to *testClient) {
 	t.Helper()
-	for range times {
-		want := lt.ts.s.gotPong.Value() + 1
-		lt.clk.Advance(interval)
-		ping, _ := recvPing(t, c)
-		if err := c.c.SendPong(ping); err != nil {
-			t.Fatal(err)
+	if err := from.c.Send(to.pub, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		m, err := to.c.recvTimeout(recvWait)
+		if err != nil {
+			t.Fatalf("%s: waiting for a packet: %v", to.name, err)
 		}
-		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
+		switch m.(type) {
+		case ReceivedPacket:
+			return
+		case KeepAliveMessage:
+		default:
+			t.Fatalf("%s: waiting for a packet: got %T", to.name, m)
+		}
 	}
 }
 
-func TestLivenessHealthyIdleClientIsKept(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
-	c := newAckingClient(t, lt.ts, "agent")
-
-	lt.answerPings(t, c, 10*time.Second, 30)
-
-	lt.wantNoSilentClose(t)
-	if got := lt.ts.s.sentPing.Value(); got != 30 {
-		t.Errorf("sent_ping = %d; want 30", got)
+func (lt *livenessTest) wantSentPings(t *testing.T, want int64) {
+	t.Helper()
+	if got := lt.ts.s.sentPing.Value(); got != want {
+		t.Fatalf("sent_ping = %d; want %d", got, want)
 	}
 }
 
-func TestLivenessOnlyFirstTickIsDelayed(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
-	setLivenessJitter(t, 3*time.Second)
-	c := newAckingClient(t, lt.ts, "agent")
-
-	lt.answerPings(t, c, 13*time.Second, 1)
-	lt.answerPings(t, c, 10*time.Second, 3)
-
-	lt.wantNoSilentClose(t)
-}
-
-func TestLivenessSilentClientIsClosed(t *testing.T) {
+func TestLivenessClientsThatAreNotPinged(t *testing.T) {
 	tests := []struct {
-		name          string
-		interval      time.Duration
-		timeout       time.Duration
-		wantPings     int // unanswered pings before the close
-		wantSilentFor time.Duration
-	}{
-		{"10sAnd25s", 10 * time.Second, 25 * time.Second, 2, 30 * time.Second},
-		{"5sAnd12s", 5 * time.Second, 12 * time.Second, 2, 15 * time.Second},
-		{"TimeoutIsTwoIntervals", 10 * time.Second, 20 * time.Second, 1, 20 * time.Second},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			lt := newLivenessTest(t, ClientLiveness{PingInterval: tt.interval, ReadTimeout: tt.timeout})
-			w := newTestWatcher(t, lt.ts, "watcher")
-			w.wantPresent(t, w.pub)
-			c := newAckingClient(t, lt.ts, "agent")
-			w.wantPresent(t, c.pub)
-
-			lt.answerPings(t, c, tt.interval, 2)
-			lastHeard := lt.clk.Now()
-
-			for range tt.wantPings {
-				lt.clk.Advance(tt.interval)
-				recvPing(t, c)
-			}
-			lt.clk.Advance(tt.interval)
-
-			got := lt.wantSilentClose(t)
-			if got.Key != c.pub {
-				t.Errorf("Key = %v; want %v", got.Key, c.pub)
-			}
-			if got.Reason != SilentCloseSilence {
-				t.Errorf("Reason = %q; want %q", got.Reason, SilentCloseSilence)
-			}
-			if got.SilentFor != tt.wantSilentFor {
-				t.Errorf("SilentFor = %v; want %v", got.SilentFor, tt.wantSilentFor)
-			}
-			if !strings.HasPrefix(got.RemoteAddr, "test-client-") {
-				t.Errorf("RemoteAddr = %q; want the address the server was given", got.RemoteAddr)
-			}
-			if d := lt.clk.Now().Sub(lastHeard); d != tt.wantSilentFor {
-				t.Errorf("closed %v after the last frame; want %v", d, tt.wantSilentFor)
-			}
-			wantConnClosed(t, c)
-			w.wantGone(t, c.pub)
-			if n := lt.silentCloses(SilentCloseSilence); n != 1 {
-				t.Errorf("silent closes = %d; want 1", n)
-			}
-		})
-	}
-}
-
-func TestLivenessAnyFrameCountsAsAlive(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
-	c := newAckingClient(t, lt.ts, "agent")
-	peer := newRegularClient(t, lt.ts, "peer")
-
-	// The agent sends a packet every 5 seconds and never answers a ping.
-	for i := 1; i <= 24; i++ {
-		lt.clk.Advance(5 * time.Second)
-		if i%2 == 0 {
-			recvPing(t, c)
-		}
-		if err := c.c.Send(peer.pub, []byte("hello")); err != nil {
-			t.Fatal(err)
-		}
-		for {
-			m, err := peer.c.recvTimeout(recvWait)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, ok := m.(ReceivedPacket); ok {
-				break
-			}
-		}
-	}
-
-	lt.wantNoSilentClose(t)
-}
-
-func TestLivenessClientsThatAreNotChecked(t *testing.T) {
-	on := ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second}
-	tests := []struct {
-		name    string
-		cfg     ClientLiveness
-		connect func(t *testing.T, ts *testServer) *testClient
+		name       string
+		connect    func(t *testing.T, ts *testServer) *testClient
+		sendPacket bool // a peer sends the client a packet first
 	}{
 		{
-			name: "ClientDoesNotAnswerPings",
-			cfg:  on,
-			connect: func(t *testing.T, ts *testServer) *testClient {
-				return newRegularClient(t, ts, "plain")
-			},
-		},
-		{
-			name: "MeshPeer",
-			cfg:  on,
-			connect: func(t *testing.T, ts *testServer) *testClient {
-				return newPingClient(t, ts, "mesh", key.NewNode(), MeshKey("mesh-key"), CanAckPings(true))
-			},
-		},
-		{
-			name: "CheckTurnedOff",
-			cfg:  ClientLiveness{},
+			name: "IdleClient",
 			connect: func(t *testing.T, ts *testServer) *testClient {
 				return newAckingClient(t, ts, "agent")
 			},
 		},
+		{
+			name: "ClientDoesNotAnswerPings",
+			connect: func(t *testing.T, ts *testServer) *testClient {
+				return newRegularClient(t, ts, "plain")
+			},
+			sendPacket: true,
+		},
+		{
+			name: "MeshPeer",
+			connect: func(t *testing.T, ts *testServer) *testClient {
+				return newPingClient(t, ts, "mesh", key.NewNode(), MeshKey("mesh-key"), CanAckPings(true))
+			},
+			sendPacket: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			lt := newLivenessTest(t, tt.cfg)
+			lt := newLivenessTest(t)
 			c := tt.connect(t, lt.ts)
+			if tt.sendPacket {
+				sendPacketTo(t, newRegularClient(t, lt.ts, "peer"), c)
+			}
 
 			// The client sends nothing for 140 seconds. Each advance crosses
 			// one keep-alive, which shows the connection is still open.
@@ -412,15 +352,114 @@ func TestLivenessClientsThatAreNotChecked(t *testing.T) {
 			}
 
 			lt.wantNoSilentClose(t)
-			if got := lt.ts.s.sentPing.Value(); got != 0 {
-				t.Errorf("sent_ping = %d; want 0", got)
-			}
+			lt.wantSentPings(t, 0)
 		})
 	}
 }
 
+func TestLivenessDeadClientWithTrafficIsClosed(t *testing.T) {
+	lt := newLivenessTest(t)
+	w := newTestWatcher(t, lt.ts, "watcher")
+	w.wantPresent(t, w.pub)
+	c := newAckingClient(t, lt.ts, "agent")
+	w.wantPresent(t, c.pub)
+	peer := newRegularClient(t, lt.ts, "peer")
+	w.wantPresent(t, peer.pub)
+
+	lt.clk.Advance(4 * time.Second)
+	sendPacketTo(t, peer, c)
+
+	// The tick at 10 seconds pings the client. The client never answers.
+	lt.clk.Advance(6 * time.Second)
+	recvPing(t, c)
+	lt.clk.Advance(10 * time.Second)
+	lt.clk.Advance(5 * time.Second)
+
+	got := lt.wantSilentClose(t)
+	if got.Key != c.pub {
+		t.Errorf("Key = %v; want %v", got.Key, c.pub)
+	}
+	if got.Reason != SilentCloseSilence {
+		t.Errorf("Reason = %q; want %q", got.Reason, SilentCloseSilence)
+	}
+	if got.SilentFor != 25*time.Second {
+		t.Errorf("SilentFor = %v; want 25s", got.SilentFor)
+	}
+	if !strings.HasPrefix(got.RemoteAddr, "test-client-") {
+		t.Errorf("RemoteAddr = %q; want the address the server was given", got.RemoteAddr)
+	}
+	wantConnClosed(t, c)
+	w.wantGone(t, c.pub)
+	if n := lt.silentCloses(SilentCloseSilence); n != 1 {
+		t.Errorf("silent closes = %d; want 1", n)
+	}
+	lt.wantSentPings(t, 1)
+}
+
+func TestLivenessClientThatAnswersIsKept(t *testing.T) {
+	tests := []struct {
+		name   string
+		answer func(t *testing.T, lt *livenessTest, c, peer *testClient, ping PingMessage)
+	}{
+		{
+			name: "WithPong",
+			answer: func(t *testing.T, lt *livenessTest, c, peer *testClient, ping PingMessage) {
+				if err := c.c.SendPong(ping); err != nil {
+					t.Fatal(err)
+				}
+				waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 1)
+			},
+		},
+		{
+			name: "WithAnyFrame",
+			answer: func(t *testing.T, lt *livenessTest, c, peer *testClient, ping PingMessage) {
+				sendPacketTo(t, c, peer)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lt := newLivenessTest(t)
+			c := newAckingClient(t, lt.ts, "agent")
+			peer := newRegularClient(t, lt.ts, "peer")
+			sendPacketTo(t, peer, c)
+
+			lt.clk.Advance(10 * time.Second)
+			ping, _ := recvPing(t, c)
+			tt.answer(t, lt, c, peer, ping)
+
+			// The time to answer runs out at 25 seconds. The keep-alive
+			// shows the server handled it and kept the connection.
+			lt.clk.Advance(60 * time.Second)
+			recvKeepAlive(t, c)
+
+			lt.wantNoSilentClose(t)
+			lt.wantSentPings(t, 1)
+		})
+	}
+}
+
+func TestLivenessOnlyFirstTickIsDelayed(t *testing.T) {
+	lt := newLivenessTest(t)
+	setLivenessJitter(t, 3*time.Second)
+	c := newAckingClient(t, lt.ts, "agent")
+	peer := newRegularClient(t, lt.ts, "peer")
+
+	for i, d := range []time.Duration{13 * time.Second, 10 * time.Second, 10 * time.Second} {
+		sendPacketTo(t, peer, c)
+		lt.clk.Advance(d)
+		ping, _ := recvPing(t, c)
+		if err := c.c.SendPong(ping); err != nil {
+			t.Fatal(err)
+		}
+		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, int64(i)+1)
+	}
+
+	lt.wantNoSilentClose(t)
+}
+
 func TestLivenessPongIsReadAndDropped(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
+	lt := newLivenessTest(t)
 	c := newAckingClient(t, lt.ts, "agent")
 
 	if err := c.c.SendPong([8]byte{1}); err != nil {
@@ -436,69 +475,9 @@ func TestLivenessPongIsReadAndDropped(t *testing.T) {
 		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, int64(i)+2)
 	}
 
-	lt.answerPings(t, c, 10*time.Second, 1)
+	lt.clk.Advance(70 * time.Second)
+	recvKeepAlive(t, c)
 	lt.wantNoSilentClose(t)
-}
-
-func TestLivenessKeepAliveIsStillSent(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
-	c := newAckingClient(t, lt.ts, "agent")
-
-	keepAlives := 0
-	for i := range 7 {
-		lt.clk.Advance(10 * time.Second)
-		ping, n := recvPing(t, c)
-		keepAlives += n
-		if err := c.c.SendPong(ping); err != nil {
-			t.Fatal(err)
-		}
-		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, int64(i)+1)
-	}
-	if keepAlives == 0 {
-		// The keep-alive of this tick was written after the ping.
-		recvKeepAlive(t, c)
-	}
-}
-
-func TestLivenessOldConnectionOfReconnectedClient(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
-	priv := key.NewNode()
-	old := newPingClient(t, lt.ts, "old", priv, CanAckPings(true))
-	lt.answerPings(t, old, 10*time.Second, 2)
-
-	// The old connection goes silent and the client connects again.
-	fresh := newPingClient(t, lt.ts, "fresh", priv, CanAckPings(true))
-	waitExpvar(t, "dup_client_keys", &lt.ts.s.dupClientKeys, 1)
-
-	for range 2 {
-		want := lt.ts.s.gotPong.Value() + 1
-		lt.clk.Advance(10 * time.Second)
-		recvPing(t, old)
-		ping, _ := recvPing(t, fresh)
-		if err := fresh.c.SendPong(ping); err != nil {
-			t.Fatal(err)
-		}
-		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
-	}
-	lt.clk.Advance(10 * time.Second)
-
-	got := lt.wantSilentClose(t)
-	if got.Key != priv.Public() || got.SilentFor != 30*time.Second {
-		t.Errorf("silent close = %+v; want the old connection after 30s", got)
-	}
-	wantConnClosed(t, old)
-	waitExpvar(t, "dup_client_keys", &lt.ts.s.dupClientKeys, 0)
-
-	want := lt.ts.s.gotPong.Value() + 1
-	ping, _ := recvPing(t, fresh)
-	if err := fresh.c.SendPong(ping); err != nil {
-		t.Fatal(err)
-	}
-	waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
-	lt.answerPings(t, fresh, 10*time.Second, 1)
-	if n := lt.silentCloses(SilentCloseSilence); n != 1 {
-		t.Errorf("silent closes = %d; want 1", n)
-	}
 }
 
 func TestLivenessPongsDoNotChangeActiveDuplicate(t *testing.T) {
@@ -511,131 +490,61 @@ func TestLivenessPongsDoNotChangeActiveDuplicate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
+			lt := newLivenessTest(t)
 			lt.ts.s.dupPolicy = tt.policy
 			peer := newRegularClient(t, lt.ts, "peer")
 			priv := key.NewNode()
+
+			// Each connection is sent a packet while it is the newest one,
+			// so the next tick pings both.
 			first := newPingClient(t, lt.ts, "first", priv, CanAckPings(true))
+			sendPacketTo(t, peer, first)
 			second := newPingClient(t, lt.ts, "second", priv, CanAckPings(true))
 			waitExpvar(t, "dup_client_keys", &lt.ts.s.dupClientKeys, 1)
+			sendPacketTo(t, peer, second)
 
-			// Both connections are alive and answer every ping. The first
-			// one answers last each time.
-			for range 3 {
-				lt.clk.Advance(10 * time.Second)
-				for _, c := range []*testClient{second, first} {
-					want := lt.ts.s.gotPong.Value() + 1
-					ping, _ := recvPing(t, c)
-					if err := c.c.SendPong(ping); err != nil {
-						t.Fatal(err)
-					}
-					waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
+			// The server probes the first connection when the second one
+			// connects.
+			probe, _ := recvPing(t, first)
+			if err := first.c.SendPong(probe); err != nil {
+				t.Fatal(err)
+			}
+			waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 1)
+
+			// Both connections are alive and answer. The first one answers
+			// last.
+			lt.clk.Advance(10 * time.Second)
+			for _, c := range []*testClient{second, first} {
+				want := lt.ts.s.gotPong.Value() + 1
+				ping, _ := recvPing(t, c)
+				if err := c.c.SendPong(ping); err != nil {
+					t.Fatal(err)
 				}
+				waitExpvar(t, "got_pong", &lt.ts.s.gotPong, want)
 			}
 			lt.wantNoSilentClose(t)
 
 			// A packet for the key still goes to the connection that
 			// connected last.
-			if err := peer.c.Send(priv.Public(), []byte("hello")); err != nil {
-				t.Fatal(err)
-			}
-			m, err := second.c.recvTimeout(recvWait)
-			if err != nil {
-				t.Fatalf("second: waiting for the packet: %v", err)
-			}
-			if pkt, ok := m.(ReceivedPacket); !ok || string(pkt.Data) != "hello" {
-				t.Fatalf("second: got %T %v; want the packet", m, m)
-			}
+			sendPacketTo(t, peer, second)
 		})
 	}
 }
 
-func TestLivenessLateTick(t *testing.T) {
-	cfg := ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second}
-
-	t.Run("HealthyClientIsKeptAfterServerPause", func(t *testing.T) {
-		lt := newLivenessTest(t, cfg)
-		c := newAckingClient(t, lt.ts, "agent")
-		lt.answerPings(t, c, 10*time.Second, 2)
-
-		// No tick runs for 40 seconds, as if the server was paused.
-		lt.answerPings(t, c, 40*time.Second, 1)
-		lt.answerPings(t, c, 10*time.Second, 2)
-
-		lt.wantNoSilentClose(t)
-	})
-
-	t.Run("SilenceIsCountedFromTheLateTick", func(t *testing.T) {
-		lt := newLivenessTest(t, cfg)
-		c := newAckingClient(t, lt.ts, "agent")
-		lt.answerPings(t, c, 10*time.Second, 2)
-
-		lt.clk.Advance(40 * time.Second)
-		recvPing(t, c)
-		lateTick := lt.clk.Now()
-		for range 2 {
-			lt.clk.Advance(10 * time.Second)
-			recvPing(t, c)
-		}
-		lt.clk.Advance(10 * time.Second)
-
-		got := lt.wantSilentClose(t)
-		if got.SilentFor != 30*time.Second {
-			t.Errorf("SilentFor = %v; want 30s", got.SilentFor)
-		}
-		if d := lt.clk.Now().Sub(lateTick); d != 30*time.Second {
-			t.Errorf("closed %v after the late tick; want 30s", d)
-		}
-	})
-
-	t.Run("ShortDelayIsNotLate", func(t *testing.T) {
-		lt := newLivenessTest(t, cfg)
-		c := newAckingClient(t, lt.ts, "agent")
-		lt.answerPings(t, c, 10*time.Second, 2)
-		lastHeard := lt.clk.Now()
-
-		// The tick due after 10 seconds runs after 15.
-		lt.clk.Advance(15 * time.Second)
-		recvPing(t, c)
-		lt.clk.Advance(5 * time.Second)
-		recvPing(t, c)
-		lt.clk.Advance(10 * time.Second)
-
-		got := lt.wantSilentClose(t)
-		if got.SilentFor != 30*time.Second {
-			t.Errorf("SilentFor = %v; want 30s", got.SilentFor)
-		}
-		if d := lt.clk.Now().Sub(lastHeard); d != 30*time.Second {
-			t.Errorf("closed %v after the last frame; want 30s", d)
-		}
-	})
-}
-
 func TestLivenessCleanCloseIsNotReported(t *testing.T) {
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second})
+	lt := newLivenessTest(t)
 	w := newTestWatcher(t, lt.ts, "watcher")
 	w.wantPresent(t, w.pub)
 	c := newAckingClient(t, lt.ts, "agent")
 	w.wantPresent(t, c.pub)
-	lt.answerPings(t, c, 10*time.Second, 1)
+	peer := newRegularClient(t, lt.ts, "peer")
+	w.wantPresent(t, peer.pub)
+	sendPacketTo(t, peer, c)
+	lt.clk.Advance(10 * time.Second)
+	recvPing(t, c)
 
 	c.close(t)
 	w.wantGone(t, c.pub)
-
-	lt.wantNoSilentClose(t)
-}
-
-func TestLivenessIdleClientIsPingedBeforeItCanBeClosed(t *testing.T) {
-	// The shortest read timeout the server accepts, and the longest delay
-	// of the first tick.
-	const interval = 10 * time.Second
-	lt := newLivenessTest(t, ClientLiveness{PingInterval: interval, ReadTimeout: 2 * interval})
-	setLivenessJitter(t, interval-1)
-	c := newAckingClient(t, lt.ts, "agent")
-
-	// The client sends nothing until the server's first ping.
-	lt.answerPings(t, c, 2*interval-1, 1)
-	lt.answerPings(t, c, interval, 3)
 
 	lt.wantNoSilentClose(t)
 }
@@ -695,7 +604,7 @@ func (lt *livenessTest) waitReadersIdle(t *testing.T) {
 		for _, set := range s.clients {
 			busy := false
 			set.ForeachClient(func(c *sclient) {
-				if c.handlingFrame.Load() != 0 {
+				if c.handling.Load() {
 					busy = true
 				}
 			})
@@ -715,63 +624,101 @@ func (lt *livenessTest) waitReadersIdle(t *testing.T) {
 }
 
 func TestLivenessBlockedReader(t *testing.T) {
-	cfg := ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second}
-
 	t.Run("HealthyClientIsKept", func(t *testing.T) {
-		lt := newLivenessTest(t, cfg)
+		lt := newLivenessTest(t)
 		c := newAckingClient(t, lt.ts, "agent")
+		peer := newRegularClient(t, lt.ts, "peer")
 		unblock := lt.blockReader(t, c)
+		sendPacketTo(t, peer, c)
 
-		// The client answers every ping for 40 seconds. The server reads
-		// none of the answers, because its reader is waiting on another
-		// server.
-		for range 4 {
-			lt.clk.Advance(10 * time.Second)
-			ping, _ := recvPing(t, c)
-			if err := c.c.SendPong(ping); err != nil {
-				t.Fatal(err)
-			}
-		}
-		lt.wantNoSilentClose(t)
-		if got := lt.ts.s.gotPong.Value(); got != 0 {
-			t.Fatalf("got_pong = %d; want 0 while the reader is blocked", got)
-		}
-
+		// The server cannot read an answer for 70 seconds, because its
+		// reader is waiting on another server. It must not ping in that
+		// time. The keep-alive shows the ticks were handled.
+		lt.firstTick(t)
+		lt.clk.Advance(60 * time.Second)
+		recvKeepAlive(t, c)
+		lt.wantSentPings(t, 0)
 		unblock()
-		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 4)
-		lt.answerPings(t, c, 10*time.Second, 3)
+
+		lt.clk.Advance(10 * time.Second)
+		ping, _ := recvPing(t, c)
+		lt.wantSentPings(t, 1)
+		if err := c.c.SendPong(ping); err != nil {
+			t.Fatal(err)
+		}
+		waitExpvar(t, "got_pong", &lt.ts.s.gotPong, 1)
+		lt.clk.Advance(15 * time.Second)
 		lt.wantNoSilentClose(t)
 	})
 
 	t.Run("DeadClientIsClosedAfterTheReaderReturns", func(t *testing.T) {
-		lt := newLivenessTest(t, cfg)
+		lt := newLivenessTest(t)
 		c := newAckingClient(t, lt.ts, "agent")
+		peer := newRegularClient(t, lt.ts, "peer")
 		unblock := lt.blockReader(t, c)
+		sendPacketTo(t, peer, c)
 
-		// The client is gone and answers nothing. The reader is blocked
-		// for 40 seconds, so the server cannot tell yet.
-		for range 4 {
-			lt.clk.Advance(10 * time.Second)
-			recvPing(t, c)
-		}
+		lt.firstTick(t)
+		lt.clk.Advance(60 * time.Second)
+		recvKeepAlive(t, c)
 		lt.wantNoSilentClose(t)
 		unblock()
-		readerReturned := lt.clk.Now()
 
-		for range 2 {
-			lt.clk.Advance(10 * time.Second)
-			recvPing(t, c)
-		}
 		lt.clk.Advance(10 * time.Second)
+		recvPing(t, c)
+		lt.clk.Advance(15 * time.Second)
 
 		got := lt.wantSilentClose(t)
-		if got.Reason != SilentCloseSilence || got.SilentFor != 30*time.Second {
-			t.Errorf("silent close = %+v; want reason %q after 30s", got, SilentCloseSilence)
+		if got.Reason != SilentCloseSilence || got.SilentFor != 25*time.Second {
+			t.Errorf("silent close = %+v; want reason %q after 25s", got, SilentCloseSilence)
 		}
-		if d := lt.clk.Now().Sub(readerReturned); d != 30*time.Second {
-			t.Errorf("closed %v after the reader returned; want 30s", d)
-		}
+		lt.wantSentPings(t, 1)
 	})
+}
+
+func TestLivenessCheckTimeoutWaitsForTheReader(t *testing.T) {
+	clk := tstest.NewClock(tstest.ClockOpts{Start: time.Unix(1_000_000, 0)})
+	s := NewServer(key.NewNode(), t.Logf)
+	defer s.Close()
+	s.clock = clk
+	c := &sclient{s: s, connectedAt: clk.Now()}
+	c.check.Store(&livenessCheck{reason: SilentCloseSilence})
+
+	wantTimerAfter := func(d time.Duration) {
+		t.Helper()
+		clk.Advance(d - 1)
+		select {
+		case <-c.checkTimeout:
+			t.Fatalf("timer ran out before %v", d)
+		default:
+		}
+		clk.Advance(1)
+		select {
+		case <-c.checkTimeout:
+		default:
+			t.Fatalf("timer did not run out after %v", d)
+		}
+	}
+
+	// The reader is handling a frame, so an answer could be waiting unread.
+	clk.Advance(answerTimeout)
+	c.handling.Store(true)
+	if err := c.onCheckTimeout(); err != nil {
+		t.Fatalf("while the reader is busy: %v", err)
+	}
+	wantTimerAfter(answerTimeout)
+
+	// The reader finished 5 seconds ago, so it gets the rest of the time.
+	c.noteRecv(clk.Now().Add(-5 * time.Second))
+	c.handling.Store(false)
+	if err := c.onCheckTimeout(); err != nil {
+		t.Fatalf("5s after the reader finished: %v", err)
+	}
+	wantTimerAfter(answerTimeout - 5*time.Second)
+
+	if err := c.onCheckTimeout(); err != errSilentClient {
+		t.Fatalf("after the reader waited the whole time: got %v; want %v", err, errSilentClient)
+	}
 }
 
 func TestLivenessSilenceDoesNotUseTimeOfDay(t *testing.T) {
@@ -789,59 +736,5 @@ func TestLivenessSilenceDoesNotUseTimeOfDay(t *testing.T) {
 	}
 	if got := c.silentFor(c.connectedAt.Add(30 * time.Second)); got != 10*time.Second {
 		t.Errorf("silence = %v; want 10s", got)
-	}
-}
-
-func TestSetClientLiveness(t *testing.T) {
-	tests := []struct {
-		name    string
-		cfg     ClientLiveness
-		wantErr string
-	}{
-		{"Off", ClientLiveness{}, ""},
-		{"On", ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 25 * time.Second}, ""},
-		{"TimeoutIsTwoIntervals", ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 20 * time.Second}, ""},
-		{
-			"TimeoutJustUnderTwoIntervals",
-			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 20*time.Second - 1},
-			"derp: read timeout 19.999999999s must be at least twice the ping interval 10s",
-		},
-		{
-			"TimeoutBetweenOneAndTwoIntervals",
-			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 15 * time.Second},
-			"derp: read timeout 15s must be at least twice the ping interval 10s",
-		},
-		{
-			"TimeoutEqualsInterval",
-			ClientLiveness{PingInterval: 10 * time.Second, ReadTimeout: 10 * time.Second},
-			"derp: read timeout 10s must be at least twice the ping interval 10s",
-		},
-		{
-			"NegativeProbeTimeout",
-			ClientLiveness{ProbeTimeout: -time.Second},
-			"derp: liveness durations must not be negative",
-		},
-		{"ProbeOnly", ClientLiveness{ProbeTimeout: 3 * time.Second}, ""},
-		{
-			"NegativeInterval",
-			ClientLiveness{PingInterval: -time.Second},
-			"derp: liveness durations must not be negative",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := NewServer(key.NewNode(), t.Logf)
-			defer s.Close()
-			err := s.SetClientLiveness(tt.cfg)
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				return
-			}
-			if err == nil || err.Error() != tt.wantErr {
-				t.Fatalf("error = %v; want %q", err, tt.wantErr)
-			}
-		})
 	}
 }
