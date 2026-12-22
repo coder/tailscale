@@ -510,9 +510,19 @@ func (ts *testServer) close(t *testing.T) error {
 
 func newTestServer(t *testing.T, ctx context.Context) *testServer {
 	t.Helper()
+	return newTestServerWithSetup(t, ctx, nil)
+}
+
+// newTestServerWithSetup runs setup before the server accepts a connection,
+// so setup can change fields that client goroutines read without a lock.
+func newTestServerWithSetup(t *testing.T, ctx context.Context, setup func(*Server)) *testServer {
+	t.Helper()
 	logf := logger.WithPrefix(t.Logf, "derp-server: ")
 	s := NewServer(key.NewNode(), logf)
 	s.SetMeshKey("mesh-key")
+	if setup != nil {
+		setup(s)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
